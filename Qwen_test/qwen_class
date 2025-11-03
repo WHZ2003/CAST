@@ -1,0 +1,413 @@
+class QwenVLClient:
+    """Wrapper for Qwen-VL API calls"""
+
+    def __init__(self, api_key: Optional[str] = None):
+        self.api_key = api_key or config.api.dashscope_key
+        self.client = OpenAI(api_key=self.api_key, base_url="https://dashscope.aliyuncs.com/compatible-mode/v1")
+
+    def analyze_scene_graph(self, image: Union[np.ndarray, str], system_prompt: str, user_prompt: str) -> str:
+        """Analyze image to extract scene graph relationships"""
+        if isinstance(image, np.ndarray):
+            image_url = image_to_base64(image)
+        else:
+            image_url = image
+
+        try:
+            completion = self.client.chat.completions.create(model=config.models.qwen_model,
+                                                             messages=[{
+                                                                 "role": "system",
+                                                                 "content": [{
+                                                                     "type": "text",
+                                                                     "text": system_prompt
+                                                                 }]
+                                                             }, {
+                                                                 "role":
+                                                                     "user",
+                                                                 "content": [{
+                                                                     "type": "image_url",
+                                                                     "image_url": {
+                                                                         "url": image_url
+                                                                     }
+                                                                 }, {
+                                                                     "type": "text",
+                                                                     "text": user_prompt
+                                                                 }]
+                                                             }])
+
+            return completion.choices[0].message.content
+        except Exception as e:
+            print(f"Error analyzing scene graph: {e}")
+            return ""
+
+    def analyze_image(self, image: Union[np.ndarray, str], system_prompt: str, user_prompt: str) -> str:
+        """
+        General image analysis using Qwen-VL
+        
+        Args:
+            image: Input image as numpy array or base64 string
+            system_prompt: System prompt for the task
+            user_prompt: User prompt for the task
+            
+        Returns:
+            Response from Qwen-VL
+        """
+        if isinstance(image, np.ndarray):
+            image_url = image_to_base64(image)
+        else:
+            image_url = image
+
+        try:
+            completion = self.client.chat.completions.create(model=config.models.qwen_model,
+                                                             messages=[{
+                                                                 "role": "system",
+                                                                 "content": [{
+                                                                     "type": "text",
+                                                                     "text": system_prompt
+                                                                 }]
+                                                             }, {
+                                                                 "role":
+                                                                     "user",
+                                                                 "content": [{
+                                                                     "type": "image_url",
+                                                                     "image_url": {
+                                                                         "url": image_url
+                                                                     }
+                                                                 }, {
+                                                                     "type": "text",
+                                                                     "text": user_prompt
+                                                                 }]
+                                                             }])
+
+            return completion.choices[0].message.content
+        except Exception as e:
+            print(f"Error analyzing image: {e}")
+            return ""
+
+    def filter_detections(self, original_image: Union[np.ndarray, str], annotated_image: Union[np.ndarray, str],
+                          detection_data: Dict[str, Any]) -> str:
+        """
+        Filter object detections to remove spurious and scene-level detections
+        while also assessing occlusion levels
+        
+        Args:
+            original_image: Original RGB image
+            annotated_image: Image with numbered bounding boxes
+            detection_data: Detection data with bounding boxes and labels
+            
+        Returns:
+            JSON string with filtered object IDs, occlusion levels, and reasoning
+        """
+        if isinstance(original_image, np.ndarray):
+            original_url = image_to_base64(original_image)
+        else:
+            original_url = original_image
+
+        if isinstance(annotated_image, np.ndarray):
+            annotated_url = image_to_base64(annotated_image)
+        else:
+            annotated_url = annotated_image
+
+        # Create system prompt for detection filtering with occlusion assessment
+        system_prompt = """You are an expert computer vision system for filtering object detections and assessing occlusion levels. Your task is to identify meaningful constituent objects, remove spurious detections, rate occlusion levels, and provide concise captions for kept objects.
+
+Rules for filtering:
+1. Remove scene-level detections (e.g., room, sky, ground, wall, background)
+2. Remove background elements that are not distinct objects
+3. Remove the detection that covers a number of independent objects that are also detected and INDICATE NO EXTRA NEW OBJECT (e.g. a box includes 2 books which are also independently detected out)
+4. Based on the previous rule, remove parts of objects when the whole object is also detected (e.g., wheel of a car if car is detected)
+5. Remove the objects that has a large invisible part in the image (e.g., a table that has only a support plane in the image)
+6. Remove objects that are two small or unimportant in the image.
+7. Keep meaningful, distinct objects that can be isolated and reconstructed in 3D. Multiple objects of the same type are allowed.
+8. Prioritize objects that have clear boundaries and can be manipulated independently
+
+Occlusion Level Assessment:
+For each object you decide to keep, assess its occlusion level(Self-Occlusion is NOT considered):
+- "no_occlusion": Object is completely visible with NO parts hidden (less than 1%)
+- "some_occlusion": Object has little/moderate occlusion (1-50% part occluded)
+- "severe_occlusion": Object is heavily occluded, only small parts visible (more than 50% part occluded)
+
+Caption Generation:
+For each object you keep, generate a concise, descriptive caption (3-8 words) that captures:
+- The object's visual appearance (color, material, style)
+- Its key characteristics or distinguishing features or quantity
+- Any notable attributes visible in the image
+Example: "red leather office chair" or "modern silver laptop computer"
+
+You must respond with a JSON object containing:
+- "keep": list of objects to keep, each with {"id": int, "occlusion_level": str, "caption": str}
+- "remove": list of object IDs to remove with reasons
+- "reasoning": overall reasoning for the filtering decisions"""
+
+        # Create user prompt with detection data
+        user_prompt = f"""Analyze these object detections and filter out spurious/scene-level detections.
+For each object you decide to keep, assess its occlusion level and generate a concise descriptive caption.
+
+Detection data:
+{detection_data}
+
+Please examine both the original image and the annotated image with numbered bounding boxes. Filter the detections to keep only meaningful constituent objects that can be reconstructed in 3D, rate their occlusion levels, and provide descriptive captions for each kept object.
+
+Return your response as a JSON object with "keep" (including id, occlusion_level, and caption for each object), "remove", and "reasoning" fields."""
+
+        try:
+            completion = self.client.chat.completions.create(model=config.models.qwen_model,
+                                                             messages=[{
+                                                                 "role": "system",
+                                                                 "content": [{
+                                                                     "type": "text",
+                                                                     "text": system_prompt
+                                                                 }]
+                                                             }, {
+                                                                 "role":
+                                                                     "user",
+                                                                 "content": [{
+                                                                     "type": "image_url",
+                                                                     "image_url": {
+                                                                         "url": original_url
+                                                                     }
+                                                                 }, {
+                                                                     "type": "image_url",
+                                                                     "image_url": {
+                                                                         "url": annotated_url
+                                                                     }
+                                                                 }, {
+                                                                     "type": "text",
+                                                                     "text": user_prompt
+                                                                 }]
+                                                             }])
+
+            return completion.choices[0].message.content
+        except Exception as e:
+            print(f"Error filtering detections: {e}")
+            return ""
+
+    def run_qwen_image_edit(self,
+                            image: Union[np.ndarray, str],
+                            prompt: str = "Inpaint the image from visible parts") -> Optional[str]:
+        """
+        Run Qwen image editing/inpainting
+        
+        Args:
+            image: Input image as numpy array or base64 string
+            prompt: Inpainting prompt
+            
+        Returns:
+            Generated image URL/data or None if generation failed
+        """
+        try:
+            from dashscope import MultiModalConversation
+
+            # Convert image to base64 format expected by Qwen
+            if isinstance(image, np.ndarray):
+                # Save image temporarily to get proper base64 encoding
+                from PIL import Image as PILImage
+                import io
+                import tempfile
+
+                # Convert numpy array to PIL Image
+                if image.shape[2] == 4:  # RGBA
+                    pil_image = PILImage.fromarray(image, 'RGBA')
+                else:  # RGB
+                    pil_image = PILImage.fromarray(image, 'RGB')
+
+                # Save to temporary file to get proper MIME type
+                with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp_file:
+                    pil_image.save(tmp_file.name, format='PNG')
+                    image_b64 = self._encode_file_for_qwen(tmp_file.name)
+
+                # Clean up temp file
+                import os
+                os.unlink(tmp_file.name)
+            else:
+                # Assume it's already a file path or base64
+                if image.startswith('data:'):
+                    image_b64 = image
+                else:
+                    image_b64 = self._encode_file_for_qwen(image)
+
+            messages = [{"role": "user", "content": [{"image": image_b64}, {"text": prompt}]}]
+
+            response = MultiModalConversation.call(api_key=self.api_key,
+                                                   model="qwen-image-edit",
+                                                   messages=messages,
+                                                #    result_format='message',
+                                                   stream=False,
+                                                   watermark=True,
+                                                   negative_prompt="")
+
+            if response.status_code == 200:
+                # Extract the generated image from response
+                if hasattr(response, 'output') and response.output:
+                    if hasattr(response.output, 'choices') and response.output.choices:
+                        choice = response.output.choices[0]
+                        if hasattr(choice, 'message') and choice.message:
+                            if hasattr(choice.message, 'content') and choice.message.content:
+                                for content in choice.message.content:
+                                    if (hasattr(content, 'image') and content.image):
+                                        return content.image
+                                    elif 'image' in content and content['image']:
+                                        return content['image']
+                import ipdb; ipdb.set_trace()
+                print("No image found in Qwen response")
+                return None
+            else:
+                print(f"Qwen API error - HTTP {response.status_code}: {response.code} - {response.message}")
+                return None
+
+        except ImportError:
+            print("dashscope package not available. Please install: pip install dashscope")
+            return None
+        except Exception as e:
+            print(f"Error running Qwen image edit: {e}")
+            return None
+
+    def _encode_file_for_qwen(self, file_path: str) -> str:
+        """
+        Encode file for Qwen API in the required format
+        Format: data:{MIME_type};base64,{base64_data}
+        """
+        mime_type, _ = mimetypes.guess_type(file_path)
+        if not mime_type or not mime_type.startswith("image/"):
+            raise ValueError("Unsupported or unrecognizable image format")
+
+        with open(file_path, "rb") as image_file:
+            encoded_string = base64.b64encode(image_file.read()).decode('utf-8')
+
+        return f"data:{mime_type};base64,{encoded_string}"
+    
+    def assess_inpainted_quality(self, 
+                                 original_image: Union[np.ndarray, str],
+                                 inpainted_image: Union[np.ndarray, str],
+                                 object_description: str) -> Dict[str, Any]:
+        """
+        Assess the quality of an inpainted/generated image
+        
+        Args:
+            original_image: Original cropped object image (possibly with occlusion)
+            inpainted_image: Generated/inpainted image
+            object_description: Description of the object
+            
+        Returns:
+            Dictionary with:
+            - passed: bool, whether quality assessment passed
+            - score: float, quality score (0-10)
+            - reasoning: str, explanation of the assessment
+        """
+        if isinstance(original_image, np.ndarray):
+            original_url = image_to_base64(original_image)
+        else:
+            original_url = original_image
+            
+        if isinstance(inpainted_image, np.ndarray):
+            inpainted_url = image_to_base64(inpainted_image)
+        else:
+            inpainted_url = inpainted_image
+        
+        system_prompt = """You are an expert image quality assessor for evaluating inpainted/generated object images.
+Your task is to assess whether the generated complete object image is realistic, coherent, and suitable for 3D reconstruction.
+
+Evaluation Criteria:
+1. **Completeness**: Is the object fully visible with no missing parts?
+2. **Coherence**: Does the generated part blend naturally with the original visible part?
+3. **Realism**: Does the generated image look realistic and physically plausible?
+4. **Structural Integrity**: Are the object's proportions and structure correct?
+5. **Quality**: Is the image clear without artifacts, distortions, or unnatural features?
+
+Scoring Guidelines:
+- 9-10: Excellent quality, perfect for 3D reconstruction
+- 7-8: Good quality, minor issues but acceptable
+- 5-6: Moderate quality, noticeable issues but usable
+- 3-4: Poor quality, significant issues
+- 0-2: Very poor quality, unusable
+
+Pass Threshold: Score >= 6.0
+
+You must respond with a JSON object containing:
+- "score": float (0-10)
+- "passed": bool (true if score >= 6.0)
+- "reasoning": string explaining the assessment
+- "issues": list of specific problems identified (empty if passed)"""
+
+        user_prompt = f"""Assess the quality of the generated/inpainted image for this object: "{object_description}"
+
+The first image shows the original object (may have occlusions or missing parts).
+The second image shows the generated complete object.
+
+Please evaluate:
+1. Does the generated image complete the object naturally?
+2. Is the generated part realistic and coherent with the visible part?
+3. Is the quality sufficient for 3D reconstruction?
+4. Are there any artifacts, distortions, or unnatural features?
+
+Provide your assessment as a JSON object with score (0-10), passed (bool), reasoning (string), and issues (list)."""
+
+        try:
+            completion = self.client.chat.completions.create(
+                model=config.models.qwen_model,
+                messages=[{
+                    "role": "system",
+                    "content": [{
+                        "type": "text",
+                        "text": system_prompt
+                    }]
+                }, {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": original_url}
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": inpainted_url}
+                        },
+                        {
+                            "type": "text",
+                            "text": user_prompt
+                        }
+                    ]
+                }]
+            )
+            
+            response_text = completion.choices[0].message.content
+            
+            # Parse JSON response
+            import json
+            # Clean up markdown code blocks if present
+            response_text = response_text.strip()
+            if response_text.startswith('```json'):
+                response_text = response_text[7:]
+            if response_text.startswith('```'):
+                response_text = response_text[3:]
+            if response_text.endswith('```'):
+                response_text = response_text[:-3]
+            response_text = response_text.strip()
+            
+            result = json.loads(response_text)
+            
+            # Ensure required fields exist
+            if 'passed' not in result:
+                result['passed'] = result.get('score', 0) >= 7.0
+            if 'issues' not in result:
+                result['issues'] = []
+            
+            return result
+            
+        except json.JSONDecodeError as e:
+            print(f"Error parsing Qwen assessment response: {e}")
+            print(f"Response was: {response_text}")
+            # Default to failed assessment
+            return {
+                "passed": False,
+                "score": 0.0,
+                "reasoning": "Failed to parse assessment response",
+                "issues": ["Assessment parsing error"]
+            }
+        except Exception as e:
+            print(f"Error assessing image quality: {e}")
+            return {
+                "passed": False,
+                "score": 0.0,
+                "reasoning": f"Assessment error: {str(e)}",
+                "issues": ["Assessment system error"]
+            }
