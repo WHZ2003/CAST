@@ -1,0 +1,7 @@
+pip install git+https://github.com/huggingface/transformers
+# pip install transformers==4.57.0 # currently, V4.57.0 is not released
+python -m pip install -r requirements.txt
+conda activate qwen_env
+python -m uvicorn server_qwen_api:app --host 0.0.0.0 --port 8001 --workers 1
+
+curl -X POST \"http://127.0.0.1:8001/chat\" -H \"Content-Type: application/json\" -d @request.json

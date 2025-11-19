@@ -1,0 +1,10 @@
+export QWEN_ENABLE_SD=1
+export QWEN_SD_MODEL="runwayml/stable-diffusion-inpainting"
+# optionally adjust steps/guidance:
+export QWEN_SD_STEPS=25
+export QWEN_SD_GUIDANCE=7.5
+# start server (adjust if you use a different process manager)
+uvicorn server_qwen_api:app --host 0.0.0.0 --port 8001 --reload
+curl http://127.0.0.1:8001/health
+# expect: {"model_loaded": true, ...}
+python test_qwen_mask_and_run.py
