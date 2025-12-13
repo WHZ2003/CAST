@@ -51,10 +51,10 @@ def install_dependencies():
         "Installing MoGe depth estimation model"
     )
 
-    run_command(
-        f"{sys.executable} -m pip install git+https://github.com/facebookresearch/pytorch3d",
-        "Installing Pytorch3D"
-    )
+    # run_command(
+    #     f"{sys.executable} -m pip install git+https://github.com/facebookresearch/pytorch3d",
+    #     "Installing Pytorch3D"
+    # )
     
     # Install package in development mode
     run_command(

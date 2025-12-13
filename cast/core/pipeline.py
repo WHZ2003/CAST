@@ -236,6 +236,20 @@ class CASTPipeline:
         if not detected_objects:
             raise RuntimeError("No objects detected in the image")
         
+        # ---------------------------------------------------------
+        # STEP 1.25: Segmentation (SAM) prior to filtering
+        # ---------------------------------------------------------
+        need_pre_segmentation = not (resume and 'filtering' in completed_stages)
+        if need_pre_segmentation:
+            print("\n" + "="*60)
+            print("STEP 1.25: Object Segmentation (SAM) for filtering")
+            print("="*60)
+            detected_objects = self.detection_module.segment_objects(
+                image,
+                detected_objects,
+                use_sam_hq=False
+            )
+
         # Step 1.5: Detection Filtering
         print("\n" + "="*60)
         print("STEP 1.5: Detection Filtering (Qwen-VL)")
@@ -277,7 +291,8 @@ class CASTPipeline:
                 image,
                 detected_objects,
                 output_dir=run_output_dir if save_intermediates else None,
-                use_sam_hq=False
+                use_sam_hq=False,
+                skip_if_masked=True
             )
             if detected_objects and save_intermediates:
                 self._save_stage_result('segmentation', detected_objects, run_output_dir)

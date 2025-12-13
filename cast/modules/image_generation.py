@@ -113,7 +113,25 @@ class ImageGenerationModule:
         # Generate prompt based on VLM caption (if available) or fallback to description
         # VLM caption is more descriptive and includes visual attributes like color, material, style
         object_description = detected_object.vlm_caption if detected_object.vlm_caption else detected_object.description
-        prompt = f"Inpaint the image from visible parts. It's a {object_description}"
+        obj = object_description or "object"
+        prompt = f"""
+        "Reconstruct a single, complete {obj} only — nothing else. "
+        "The output must contain exactly one standalone {obj} that is not attached to, "
+        "touching, or interacting with any supporting objects, furniture, surfaces, or backgrounds. "
+        "Preserve the object's correct geometry, style, and material while "
+        "reconstructing missing areas smoothly and realistically. "
+        "Place the {obj} centered in the frame with clean white margins so no "
+        "part of it touches the image edges. "
+        "The background must be pure white, uniform, shadow-free, and artifact-free. "
+        "Do NOT generate extra objects, duplicates, people, animals, or props. "
+        "The final output must contain exactly one {obj}."
+        "You need to remove any supporting structures, furniture, or surfaces that the {obj} was on or against."
+        "You need to remove any supporting structures, furniture, or surfaces that the {obj} was on or against."
+        "You need to remove any supporting structures, furniture, or surfaces that the {obj} was on or against."
+        "If you generatte any such supporting elements, the output will be considered INCORRECT. You must ONLY generate the {obj}."
+        "It's FORBIDDEN to generate any supporting elements like furniture, surfaces, or backgrounds. You must ONLY generate the {obj}."
+        "The {obj} is ALLOWED to be floating in midair with no support, as long as it is fully and cleanly reconstructed."
+        """.strip()
         
         try:
             if self.provider == "replicate":

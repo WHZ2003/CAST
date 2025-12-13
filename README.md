@@ -78,11 +78,11 @@ cp .env.example .env
 # check available parameters 
 python -m cast.cli -h 
 
-# inference example
-python -m cast.cli -i assets/inputs/doll2.png --output outputs --enable-generation --pose-estimation-backend pytorch --generation-provider qwen --mesh-provider trellis
+# inference example using the local TripoSR backend for meshes
+python -m cast.cli -i assets/inputs/doll2.png --output outputs --enable-generation --pose-estimation-backend pytorch --generation-provider qwen --mesh-provider tripo3d
 # or using render-and-compare to get the rotation
 # also turn-on the debug mode to view registration results 
-python -m cast.cli -i assets/inputs/car2.png --output output --enable-generation --pose-estimation-backend pytorch --generation-provider qwen --mesh-provider trellis --render-and-compare --debug
+python -m cast.cli -i assets/inputs/car2.png --output output --enable-generation --pose-estimation-backend pytorch --generation-provider qwen --mesh-provider tripo3d --render-and-compare --debug
 ```
 
 

@@ -1,25 +1,47 @@
 """
 API client wrappers for external services
 """
-import os
-import requests
-import time
 import base64
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
 import asyncio
 import mimetypes
-import dashscope
-from typing import Dict, Any, Optional, List, Union
+from typing import Dict, Any, Optional, List, Union, Tuple
 from pathlib import Path
+
+import numpy as np
+import requests
 import replicate
 from httpx import Timeout
-from openai import OpenAI
+from PIL import Image
 
 from ..config.settings import config
 from .image_utils import image_to_base64
-import numpy as np
 
-dashscope.base_http_api_url = 'https://dashscope.aliyuncs.com/api/v1'
-
+WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
+GROUND_SAM_DIR = Path(__file__).resolve().parents[2] / "thirdparty" / "Grounded-Segment-Anything"
+GROUND_SAM_SCRIPT = GROUND_SAM_DIR / "automatic_label_ram_demo.py"
+DIFFUSER_ROOT = WORKSPACE_ROOT / "Diffuser"
+DIFFUSER_LOCAL_API = DIFFUSER_ROOT / "local_api.py"
+QWEN_ROOT = WORKSPACE_ROOT / "Qwen"
+QWEN_LOCAL_CLI = QWEN_ROOT / "local_cli.py"
+TRIPOSR_ROOT = WORKSPACE_ROOT / "TripoSR"
+TRIPOSR_RUN = TRIPOSR_ROOT / "run.py"
+DIFFUSER_ENV = "flux"
+QWEN_ENV = "qwen_env"
+QWEN_PYTHON = os.environ.get("QWEN_PYTHON")
+if not QWEN_PYTHON:
+    candidate = Path.home() / "miniconda3" / "envs" / QWEN_ENV / "bin" / "python"
+    if candidate.exists():
+        QWEN_PYTHON = str(candidate)
+TRIPOSR_ENV = "TripoSR"
 REPLICATE_TIMEOUT = Timeout(
     10080.0,  # default timeout
     read=10080.0,  # 3 hour minutes read timeout
@@ -29,649 +51,363 @@ REPLICATE_TIMEOUT = Timeout(
 )
 
 
-class ReplicateClient:
-    """Wrapper for Replicate API calls"""
+def _is_data_url(value: str) -> bool:
+    return isinstance(value, str) and value.startswith("data:") and ";base64," in value
 
-    def __init__(self, api_token: Optional[str] = None):
-        self.api_token = api_token or config.api.replicate_token
-        self.client = replicate.Client(api_token=self.api_token, timeout=600)
 
-    def run_ram_grounded_sam(self,
-                             image: Union[np.ndarray, str],
-                             use_sam_hq: bool = True,
-                             show_visualisation: bool = False) -> Dict[str, Any]:
-        """
-        Run RAM-Grounded-SAM for combined object recognition, detection and segmentation
-        
-        Args:
-            image: Input image as numpy array or base64 string
-            use_sam_hq: Use sam_hq instead of SAM for prediction (default: False)
-            show_visualisation: Output bounding box and masks on the image (default: False)
-            
-        Returns:
-            Dictionary containing:
-            - tags: String of detected tags
-            - json_data: List of detected objects with bounding boxes and labels
-            - masked_img: Base64 encoded masked image (if show_visualisation=True)
-            - rounding_box_img: Base64 encoded image with bounding boxes (if show_visualisation=True)
-        """
+def _save_data_url_to_file(data_url: str, destination: Path) -> None:
+    header, b64data = data_url.split(",", 1)
+    destination.write_bytes(base64.b64decode(b64data))
 
-        async def run_core(model_name: str, input: Any):
-            async with asyncio.TaskGroup() as tg:
-                tasks = [tg.create_task(self.client.async_run(model_name, input=input))]
-                return await asyncio.gather(*tasks)
 
-        if isinstance(image, np.ndarray):
-            image_b64 = image_to_base64(image)
+def _normalize_array(arr: np.ndarray) -> np.ndarray:
+    array = np.array(arr)
+    if array.dtype != np.uint8:
+        array = np.clip(array, 0, 255).astype(np.uint8)
+    return array
+
+
+def _ensure_image_path(image: Union[np.ndarray, str], tmp_dir: Path, prefix: str) -> Tuple[Path, bool]:
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    if isinstance(image, np.ndarray):
+        array = _normalize_array(image)
+        dest = tmp_dir / f"{prefix}.png"
+        if array.ndim == 2:
+            Image.fromarray(array, mode="L").save(dest)
+        elif array.ndim == 3 and array.shape[2] == 4:
+            Image.fromarray(array, mode="RGBA").save(dest)
         else:
-            image_b64 = image
+            Image.fromarray(array[..., :3], mode="RGB").save(dest)
+        return dest, True
+
+    if isinstance(image, str):
+        candidate = image.strip()
+        if _is_data_url(candidate):
+            dest = tmp_dir / f"{prefix}.png"
+            _save_data_url_to_file(candidate, dest)
+            return dest, True
+        if os.path.isfile(candidate):
+            return Path(candidate), False
+        if candidate.startswith("http://") or candidate.startswith("https://"):
+            response = requests.get(candidate, timeout=30)
+            response.raise_for_status()
+            dest = tmp_dir / f"{prefix}.png"
+            dest.write_bytes(response.content)
+            return dest, True
+        raise ValueError(f"Unable to interpret image string: {candidate}")
+
+    raise ValueError(f"Unsupported image type: {type(image)}")
+
+
+def _path_to_data_url(path: Path) -> str:
+    ext = path.suffix.lower().lstrip(".") or "png"
+    if ext == "jpg":
+        ext = "jpeg"
+    with path.open("rb") as f:
+        data = f.read()
+    return f"data:image/{ext};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def _run_diffuser_action(action: str, image: Union[np.ndarray, str], prompt: str = "", mask: Optional[Union[np.ndarray, str]] = None) -> Optional[str]:
+    if action == "inpaint" and mask is None:
+        print("Diffuser inpainting requires a mask.")
+        return None
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        temp_path = Path(tmpdir)
+        image_path, _ = _ensure_image_path(image, temp_path, f"{action}_image")
+        mask_path = None
+        if mask is not None:
+            mask_path, _ = _ensure_image_path(mask, temp_path, f"{action}_mask")
+
+        cmd = [
+            "conda", "run", "-n", DIFFUSER_ENV,
+            "python", str(DIFFUSER_LOCAL_API),
+            "--action", action,
+            "--image", str(image_path)
+        ]
+
+        if mask_path is not None:
+            cmd += ["--mask", str(mask_path)]
+        if prompt:
+            cmd += ["--prompt", prompt]
 
         try:
-            # loop = asyncio.get_event_loop()
-            output = asyncio.run(
-                run_core(
-                    config.models.ram_grounded_sam_model,
-                    input={
-                        "input_image": image_b64,
-                        "use_sam_hq": use_sam_hq,
-                        "show_visualisation": show_visualisation
-                    },
-                ))[0]
-            return output
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            print(f"Error running RAM-Grounded-SAM: {e}")
-            return {}
-
-    def run_inpainting(self,
-                       image: Union[np.ndarray, str],
-                       mask: Union[np.ndarray, str],
-                       prompt: str = "high quality, detailed") -> str:
-        """Run stable diffusion inpainting"""
-
-        async def run_core(model_name: str, input: Any):
-            async with asyncio.TaskGroup() as tg:
-                tasks = [tg.create_task(self.client.async_run(model_name, input=input))]
-                return await asyncio.gather(*tasks)
-
-        if isinstance(image, np.ndarray):
-            image_b64 = image_to_base64(image)
-        else:
-            image_b64 = image
-
-        if isinstance(mask, np.ndarray):
-            mask_b64 = image_to_base64(mask)
-        else:
-            mask_b64 = mask
-
-        try:
-            output = asyncio.run(
-                run_core(config.models.sd_inpainting_model,
-                         input={
-                             "image": image_b64,
-                             "mask": mask_b64,
-                             "prompt": prompt,
-                             "num_inference_steps": 20,
-                             "guidance_scale": 7.5,
-                             "strength": 0.99
-                         }))[0]
-            return output
-        except Exception as e:
-            print(f"Error running stable diffusion inpainting: {e}")
+            proc = subprocess.run(cmd, cwd=DIFFUSER_ROOT, capture_output=True, text=True, check=True)
+            payload = json.loads(proc.stdout)
+        except subprocess.CalledProcessError as exc:
+            print(f"Diffuser {action} failed: {exc.stderr.strip()}")
+            return None
+        except json.JSONDecodeError as exc:
+            print(f"Diffuser {action} returned invalid JSON: {exc}")
+            print(proc.stdout)
             return None
 
-    def run_kontext_generation(self, image: Union[np.ndarray, str], prompt: str = "complete the image") -> str:
-        """
-        Run Flux Kontext for image generation/completion
-        
-        Args:
-            image: Input image as numpy array or base64 string  
-            prompt: Generation prompt
-            
-        Returns:
-            Generated image URL or base64 string
-        """
+        if payload.get("status") != "ok":
+            print(f"Diffuser {action} error: {payload.get('error')}")
+            return None
 
-        async def run_core(model_name: str, input: Any):
-            async with asyncio.TaskGroup() as tg:
-                tasks = [tg.create_task(self.client.async_run(model_name, input=input))]
-                return await asyncio.gather(*tasks)
+        return payload.get("image")
 
-        if isinstance(image, np.ndarray):
-            image_b64 = image_to_base64(image)
-        else:
-            image_b64 = image
 
+class ReplicateClient:
+    """Local wrapper that routes Kontext generation through the Flux/Diffuser CLI."""
+
+    def __init__(self, prompt_template: str = "complete the image"):
+        self.prompt_template = prompt_template
+
+    def run_kontext_generation(self, image: Union[np.ndarray, str], prompt: str = "") -> Optional[io.BytesIO]:
+        """Run the local Kontext generator and return the result as a file-like object."""
+
+        prompt_text = prompt or self.prompt_template
+        result = _run_diffuser_action("kontext", image, prompt=prompt_text)
+        if not result:
+            return None
         try:
-            loop = asyncio.get_event_loop()
-            output = loop.run_until_complete(
-                run_core("black-forest-labs/flux-kontext-dev",
-                         input={
-                             "input_image": image_b64,
-                             "prompt": prompt,
-                             "num_inference_steps": 30,
-                         }))[0]
-            return output
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            print(f"Error running Kontext generation: {e}")
+            header, encoded = result.split(",", 1)
+            decoded = base64.b64decode(encoded)
+            return io.BytesIO(decoded)
+        except Exception as exc:
+            print(f"Failed to parse Kontext generation output: {exc}")
             return None
 
 
 class Tripo3DClient:
-    """Wrapper for Tripo3D API calls"""
+    """Local wrapper that runs TripoSR locally for 3D mesh generation."""
 
-    def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or config.api.tripo3d_key
-        self.base_url = "https://api.tripo3d.ai/v2/openapi"
+    def __init__(self):
+        self.tasks: Dict[str, Dict[str, Any]] = {}
+
+    def _write_image_to_file(self, image: Union[np.ndarray, str, Path], tmp_dir: Path) -> Path:
+        if isinstance(image, np.ndarray):
+            array = _normalize_array(image)
+            dest = tmp_dir / "input.png"
+            Image.fromarray(array).save(dest)
+            return dest
+
+        if isinstance(image, Path):
+            return image
+
+        if isinstance(image, str):
+            candidate = image.strip()
+            if os.path.isfile(candidate):
+                return Path(candidate)
+            if _is_data_url(candidate):
+                dest = tmp_dir / "input.png"
+                _save_data_url_to_file(candidate, dest)
+                return dest
+            raise ValueError(f"Unable to resolve image path: {candidate}")
+
+        raise ValueError("Unsupported image type for Tripo3DClient")
 
     def upload_image(self, image: Union[np.ndarray, str, Path]) -> str:
-        """Upload image and get file token"""
-        if isinstance(image, np.ndarray):
-            # Convert to bytes for upload
-            import io
-            from PIL import Image as PILImage
-            pil_image = PILImage.fromarray(image)
-            img_bytes = io.BytesIO()
-            pil_image.save(img_bytes, format='PNG')
-            img_bytes = img_bytes.getvalue()
-        else:
-            # Read from file
-            with open(image, 'rb') as f:
-                img_bytes = f.read()
-
-        headers = {"Authorization": f"Bearer {self.api_key}"}
-
-        files = {"file": ("image.png", img_bytes, "image/png")}
-
-        try:
-            response = requests.post(f"{self.base_url}/upload", headers=headers, files=files)
-            response.raise_for_status()
-            return response.json()["data"]["image_token"]
-        except Exception as e:
-            print(f"Error uploading image to Tripo3D: {e}")
-            return ""
+        tmp_dir = Path(tempfile.mkdtemp(prefix="tripo_upload_"))
+        img_path = self._write_image_to_file(image, tmp_dir)
+        return str(img_path)
 
     def create_3d_model(self, file_token: str) -> str:
-        """Create 3D model from uploaded image"""
-        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"}
-
-        data = {
-            "type": "image_to_model",
-            "file": {
-                "type": "png",
-                "file_token": file_token
-            },
-            "model_version": "v3.0-20250812",
-        }
+        job_id = str(uuid.uuid4())
+        output_dir = Path(tempfile.mkdtemp(prefix="tripo_job_"))
+        cmd = [
+            "conda", "run", "-n", TRIPOSR_ENV,
+            "python", str(TRIPOSR_RUN),
+            file_token,
+            "--output-dir", str(output_dir),
+            "--model-save-format", "glb",
+        ]
 
         try:
-            response = requests.post(f"{self.base_url}/task", headers=headers, json=data)
-            response.raise_for_status()
-            return response.json()["data"]["task_id"]
-        except Exception as e:
-            print(f"Error creating 3D model: {e}")
-            return ""
+            subprocess.run(cmd, cwd=TRIPOSR_ROOT, check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as exc:
+            print(f"TripoSR failed: {exc.stderr.strip()}")
+            self.tasks[job_id] = {"status": "failed", "error": exc.stderr}
+            return job_id
 
-    def get_task_status(self, task_id: str) -> Dict[str, Any]:
-        """Get task status and results"""
-        headers = {"Authorization": f"Bearer {self.api_key}"}
+        mesh_path = output_dir / "0" / "mesh.glb"
+        self.tasks[job_id] = {"status": "succeeded", "mesh_path": mesh_path}
+        return job_id
 
-        try:
-            response = requests.get(f"{self.base_url}/task/{task_id}", headers=headers)
-            response.raise_for_status()
-            return response.json()["data"]
-        except Exception as e:
-            print(f"Error getting task status: {e}")
-            return {}
+    def wait_for_completion(self, task_id: str, timeout: int = 600) -> Dict[str, Any]:
+        task = self.tasks.get(task_id)
+        if not task:
+            raise ValueError(f"Unknown Tripo3D task: {task_id}")
 
-    def wait_for_completion(self, task_id: str, timeout: int = 300) -> Dict[str, Any]:
-        """Wait for task completion with timeout"""
-        start_time = time.time()
+        if task.get("status") == "failed":
+            raise Exception(task.get("error", "TripoSR job failed"))
 
-        while time.time() - start_time < timeout:
-            status = self.get_task_status(task_id)
+        mesh_path = task.get("mesh_path")
+        if mesh_path is None or not mesh_path.exists():
+            raise FileNotFoundError("TripoSR output mesh not found")
 
-            if status.get("status") == "success":
-                return status
-            elif status.get("status") == "failed":
-                raise Exception(f"Task failed: {status.get('error', 'Unknown error')}")
-
-            time.sleep(5)  # Wait 5 seconds before checking again
-
-        raise TimeoutError(f"Task {task_id} did not complete within {timeout} seconds")
+        return {"status": "success", "result": {"pbr_model": {"url": str(mesh_path)}}}
 
     def download_model(self, download_url: str, output_path: Path) -> bool:
-        """Download 3D model file"""
         try:
-            response = requests.get(download_url)
-            response.raise_for_status()
-
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(output_path, 'wb') as f:
-                f.write(response.content)
-
+            shutil.copy(download_url, output_path)
             return True
-        except Exception as e:
-            print(f"Error downloading model: {e}")
+        except Exception as exc:
+            print(f"Failed to copy TripoSR mesh: {exc}")
             return False
 
 
+def _run_qwen_cli(method: str, payload: Dict[str, Any]) -> Optional[Any]:
+    fd, tmp_path = tempfile.mkstemp(suffix=".json")
+    os.close(fd)
+    payload_path = Path(tmp_path)
+    with payload_path.open("w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False)
+
+    python_bin = QWEN_PYTHON if QWEN_PYTHON and Path(QWEN_PYTHON).exists() else None
+    if python_bin:
+        cmd = [
+            python_bin,
+            str(QWEN_LOCAL_CLI),
+            "--method", method,
+            "--payload", str(payload_path),
+        ]
+    else:
+        cmd = [
+            "conda", "run", "-n", QWEN_ENV,
+            "python", str(QWEN_LOCAL_CLI),
+            "--method", method,
+            "--payload", str(payload_path)
+        ]
+
+    env = os.environ.copy()
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+    proc = None
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=QWEN_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+        if proc.stderr:
+            stderr_text = proc.stderr.strip()
+            if stderr_text:
+                print(f"[Qwen CLI stderr] {stderr_text}")
+        raw_output = proc.stdout.strip()
+        if raw_output:
+            print(f"[_run_qwen_cli] raw_output startswith {raw_output[:120]}")
+        if not raw_output:
+            raise json.JSONDecodeError("empty response", raw_output, 0)
+        json_start = raw_output.find("{")
+        json_end = raw_output.rfind("}")
+        if json_start != -1 and json_end != -1 and json_end >= json_start:
+            json_text = raw_output[json_start:json_end + 1]
+        else:
+            json_text = raw_output
+        response = json.loads(json_text)
+    except subprocess.CalledProcessError as exc:
+        stderr_text = exc.stderr.strip() if exc.stderr else ""
+        print(f"Qwen CLI {method} failed: {stderr_text}")
+        return None
+    except json.JSONDecodeError as exc:
+        print(f"Qwen CLI {method} returned invalid JSON: {exc}")
+        if proc is not None:
+            print(proc.stdout)
+            if proc.stderr:
+                print(proc.stderr)
+        return None
+    finally:
+        try:
+            payload_path.unlink()
+        except OSError:
+            pass
+
+    if response.get("status") != "ok":
+        print(f"Qwen CLI {method} error: {response.get('error')}")
+        return None
+
+    return response.get("result")
+
+
 class QwenVLClient:
-    """Wrapper for Qwen-VL API calls"""
+    """Qwen-VL wrapper that routes requests through the local CLI"""
 
     def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or config.api.dashscope_key
-        self.client = OpenAI(api_key=self.api_key, base_url="https://dashscope.aliyuncs.com/compatible-mode/v1")
+        self.api_key = api_key
 
     def analyze_scene_graph(self, image: Union[np.ndarray, str], system_prompt: str, user_prompt: str) -> str:
-        """Analyze image to extract scene graph relationships"""
-        if isinstance(image, np.ndarray):
-            image_url = image_to_base64(image)
-        else:
-            image_url = image
-
-        try:
-            completion = self.client.chat.completions.create(model=config.models.qwen_model,
-                                                             messages=[{
-                                                                 "role": "system",
-                                                                 "content": [{
-                                                                     "type": "text",
-                                                                     "text": system_prompt
-                                                                 }]
-                                                             }, {
-                                                                 "role":
-                                                                     "user",
-                                                                 "content": [{
-                                                                     "type": "image_url",
-                                                                     "image_url": {
-                                                                         "url": image_url
-                                                                     }
-                                                                 }, {
-                                                                     "type": "text",
-                                                                     "text": user_prompt
-                                                                 }]
-                                                             }])
-
-            return completion.choices[0].message.content
-        except Exception as e:
-            print(f"Error analyzing scene graph: {e}")
-            return ""
+        payload = {
+            "image": image_to_base64(image),
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+        }
+        result = _run_qwen_cli("analyze_scene_graph", payload)
+        return result or ""
 
     def analyze_image(self, image: Union[np.ndarray, str], system_prompt: str, user_prompt: str) -> str:
-        """
-        General image analysis using Qwen-VL
-        
-        Args:
-            image: Input image as numpy array or base64 string
-            system_prompt: System prompt for the task
-            user_prompt: User prompt for the task
-            
-        Returns:
-            Response from Qwen-VL
-        """
-        if isinstance(image, np.ndarray):
-            image_url = image_to_base64(image)
-        else:
-            image_url = image
+        payload = {
+            "image": image_to_base64(image),
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+        }
+        result = _run_qwen_cli("analyze_image", payload)
+        return result or ""
 
-        try:
-            completion = self.client.chat.completions.create(model=config.models.qwen_model,
-                                                             messages=[{
-                                                                 "role": "system",
-                                                                 "content": [{
-                                                                     "type": "text",
-                                                                     "text": system_prompt
-                                                                 }]
-                                                             }, {
-                                                                 "role":
-                                                                     "user",
-                                                                 "content": [{
-                                                                     "type": "image_url",
-                                                                     "image_url": {
-                                                                         "url": image_url
-                                                                     }
-                                                                 }, {
-                                                                     "type": "text",
-                                                                     "text": user_prompt
-                                                                 }]
-                                                             }])
-
-            return completion.choices[0].message.content
-        except Exception as e:
-            print(f"Error analyzing image: {e}")
-            return ""
-
-    def filter_detections(self, original_image: Union[np.ndarray, str], annotated_image: Union[np.ndarray, str],
-                          detection_data: Dict[str, Any]) -> str:
-        """
-        Filter object detections to remove spurious and scene-level detections
-        while also assessing occlusion levels
-        
-        Args:
-            original_image: Original RGB image
-            annotated_image: Image with numbered bounding boxes
-            detection_data: Detection data with bounding boxes and labels
-            
-        Returns:
-            JSON string with filtered object IDs, occlusion levels, and reasoning
-        """
-        if isinstance(original_image, np.ndarray):
-            original_url = image_to_base64(original_image)
-        else:
-            original_url = original_image
-
-        if isinstance(annotated_image, np.ndarray):
-            annotated_url = image_to_base64(annotated_image)
-        else:
-            annotated_url = annotated_image
-
-        # Create system prompt for detection filtering with occlusion assessment
-        system_prompt = """You are an expert computer vision system for filtering object detections and assessing occlusion levels. Your task is to identify meaningful constituent objects, remove spurious detections, rate occlusion levels, and provide concise captions for kept objects.
-
-Rules for filtering:
-1. Remove scene-level detections (e.g., room, sky, ground, wall, background)
-2. Remove background elements that are not distinct objects
-3. Remove the detection that covers a number of independent objects that are also detected and INDICATE NO EXTRA NEW OBJECT (e.g. a box includes 2 books which are also independently detected out)
-4. Based on the previous rule, remove parts of objects when the whole object is also detected (e.g., wheel of a car if car is detected)
-5. Remove the objects that has a large invisible part in the image (e.g., a table that has only a support plane in the image)
-6. Remove objects that are two small or unimportant in the image.
-7. Keep meaningful, distinct objects that can be isolated and reconstructed in 3D. Multiple objects of the same type are allowed.
-8. Prioritize objects that have clear boundaries and can be manipulated independently
-
-Occlusion Level Assessment:
-For each object you decide to keep, assess its occlusion level(Self-Occlusion is NOT considered):
-- "no_occlusion": Object is completely visible with NO parts hidden (less than 1%)
-- "some_occlusion": Object has little/moderate occlusion (1-50% part occluded)
-- "severe_occlusion": Object is heavily occluded, only small parts visible (more than 50% part occluded)
-
-Caption Generation:
-For each object you keep, generate a concise, descriptive caption (3-8 words) that captures:
-- The object's visual appearance (color, material, style)
-- Its key characteristics or distinguishing features or quantity
-- Any notable attributes visible in the image
-Example: "red leather office chair" or "modern silver laptop computer"
-
-You must respond with a JSON object containing:
-- "keep": list of objects to keep, each with {"id": int, "occlusion_level": str, "caption": str}
-- "remove": list of object IDs to remove with reasons
-- "reasoning": overall reasoning for the filtering decisions"""
-
-        # Create user prompt with detection data
-        user_prompt = f"""Analyze these object detections and filter out spurious/scene-level detections.
-For each object you decide to keep, assess its occlusion level and generate a concise descriptive caption.
-
-Detection data:
-{detection_data}
-
-Please examine both the original image and the annotated image with numbered bounding boxes. Filter the detections to keep only meaningful constituent objects that can be reconstructed in 3D, rate their occlusion levels, and provide descriptive captions for each kept object.
-
-Return your response as a JSON object with "keep" (including id, occlusion_level, and caption for each object), "remove", and "reasoning" fields."""
-
-        try:
-            completion = self.client.chat.completions.create(model=config.models.qwen_model,
-                                                             messages=[{
-                                                                 "role": "system",
-                                                                 "content": [{
-                                                                     "type": "text",
-                                                                     "text": system_prompt
-                                                                 }]
-                                                             }, {
-                                                                 "role":
-                                                                     "user",
-                                                                 "content": [{
-                                                                     "type": "image_url",
-                                                                     "image_url": {
-                                                                         "url": original_url
-                                                                     }
-                                                                 }, {
-                                                                     "type": "image_url",
-                                                                     "image_url": {
-                                                                         "url": annotated_url
-                                                                     }
-                                                                 }, {
-                                                                     "type": "text",
-                                                                     "text": user_prompt
-                                                                 }]
-                                                             }])
-
-            return completion.choices[0].message.content
-        except Exception as e:
-            print(f"Error filtering detections: {e}")
-            return ""
+    def filter_detections(
+        self,
+        masked_image: Union[np.ndarray, str],
+        detection_data: Dict[str, Any],
+        annotated_image: Optional[Union[np.ndarray, str]] = None,
+    ) -> str:
+        payload = {
+            "masked_image": image_to_base64(masked_image),
+            "detection_data": detection_data,
+        }
+        if annotated_image is not None:
+            payload["annotated_image"] = image_to_base64(annotated_image)
+        result = _run_qwen_cli("filter_detections", payload)
+        return result or ""
 
     def run_qwen_image_edit(self,
                             image: Union[np.ndarray, str],
                             prompt: str = "Inpaint the image from visible parts") -> Optional[str]:
-        """
-        Run Qwen image editing/inpainting
-        
-        Args:
-            image: Input image as numpy array or base64 string
-            prompt: Inpainting prompt
-            
-        Returns:
-            Generated image URL/data or None if generation failed
-        """
-        try:
-            from dashscope import MultiModalConversation
-
-            # Convert image to base64 format expected by Qwen
-            if isinstance(image, np.ndarray):
-                # Save image temporarily to get proper base64 encoding
-                from PIL import Image as PILImage
-                import io
-                import tempfile
-
-                # Convert numpy array to PIL Image
-                if image.shape[2] == 4:  # RGBA
-                    pil_image = PILImage.fromarray(image, 'RGBA')
-                else:  # RGB
-                    pil_image = PILImage.fromarray(image, 'RGB')
-
-                # Save to temporary file to get proper MIME type
-                with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp_file:
-                    pil_image.save(tmp_file.name, format='PNG')
-                    image_b64 = self._encode_file_for_qwen(tmp_file.name)
-
-                # Clean up temp file
-                import os
-                os.unlink(tmp_file.name)
-            else:
-                # Assume it's already a file path or base64
-                if image.startswith('data:'):
-                    image_b64 = image
-                else:
-                    image_b64 = self._encode_file_for_qwen(image)
-
-            messages = [{"role": "user", "content": [{"image": image_b64}, {"text": prompt}]}]
-
-            response = MultiModalConversation.call(api_key=self.api_key,
-                                                   model="qwen-image-edit",
-                                                   messages=messages,
-                                                #    result_format='message',
-                                                   stream=False,
-                                                   watermark=True,
-                                                   negative_prompt="")
-
-            if response.status_code == 200:
-                # Extract the generated image from response
-                if hasattr(response, 'output') and response.output:
-                    if hasattr(response.output, 'choices') and response.output.choices:
-                        choice = response.output.choices[0]
-                        if hasattr(choice, 'message') and choice.message:
-                            if hasattr(choice.message, 'content') and choice.message.content:
-                                for content in choice.message.content:
-                                    if (hasattr(content, 'image') and content.image):
-                                        return content.image
-                                    elif 'image' in content and content['image']:
-                                        return content['image']
-                import ipdb; ipdb.set_trace()
-                print("No image found in Qwen response")
-                return None
-            else:
-                print(f"Qwen API error - HTTP {response.status_code}: {response.code} - {response.message}")
-                return None
-
-        except ImportError:
-            print("dashscope package not available. Please install: pip install dashscope")
-            return None
-        except Exception as e:
-            print(f"Error running Qwen image edit: {e}")
-            return None
+        payload = {
+            "image": image_to_base64(image),
+            "prompt": prompt,
+        }
+        return _run_qwen_cli("run_qwen_image_edit", payload)
 
     def _encode_file_for_qwen(self, file_path: str) -> str:
-        """
-        Encode file for Qwen API in the required format
-        Format: data:{MIME_type};base64,{base64_data}
-        """
         mime_type, _ = mimetypes.guess_type(file_path)
         if not mime_type or not mime_type.startswith("image/"):
             raise ValueError("Unsupported or unrecognizable image format")
 
         with open(file_path, "rb") as image_file:
-            encoded_string = base64.b64encode(image_file.read()).decode('utf-8')
+            encoded_string = base64.b64encode(image_file.read()).decode("utf-8")
 
         return f"data:{mime_type};base64,{encoded_string}"
-    
-    def assess_inpainted_quality(self, 
+
+    def assess_inpainted_quality(self,
                                  original_image: Union[np.ndarray, str],
                                  inpainted_image: Union[np.ndarray, str],
                                  object_description: str) -> Dict[str, Any]:
-        """
-        Assess the quality of an inpainted/generated image
-        
-        Args:
-            original_image: Original cropped object image (possibly with occlusion)
-            inpainted_image: Generated/inpainted image
-            object_description: Description of the object
-            
-        Returns:
-            Dictionary with:
-            - passed: bool, whether quality assessment passed
-            - score: float, quality score (0-10)
-            - reasoning: str, explanation of the assessment
-        """
-        if isinstance(original_image, np.ndarray):
-            original_url = image_to_base64(original_image)
-        else:
-            original_url = original_image
-            
-        if isinstance(inpainted_image, np.ndarray):
-            inpainted_url = image_to_base64(inpainted_image)
-        else:
-            inpainted_url = inpainted_image
-        
-        system_prompt = """You are an expert image quality assessor for evaluating inpainted/generated object images.
-Your task is to assess whether the generated complete object image is realistic, coherent, and suitable for 3D reconstruction.
-
-Evaluation Criteria:
-1. **Completeness**: Is the object fully visible with no missing parts?
-2. **Coherence**: Does the generated part blend naturally with the original visible part?
-3. **Realism**: Does the generated image look realistic and physically plausible?
-4. **Structural Integrity**: Are the object's proportions and structure correct?
-5. **Quality**: Is the image clear without artifacts, distortions, or unnatural features?
-
-Scoring Guidelines:
-- 9-10: Excellent quality, perfect for 3D reconstruction
-- 7-8: Good quality, minor issues but acceptable
-- 5-6: Moderate quality, noticeable issues but usable
-- 3-4: Poor quality, significant issues
-- 0-2: Very poor quality, unusable
-
-Pass Threshold: Score >= 6.0
-
-You must respond with a JSON object containing:
-- "score": float (0-10)
-- "passed": bool (true if score >= 6.0)
-- "reasoning": string explaining the assessment
-- "issues": list of specific problems identified (empty if passed)"""
-
-        user_prompt = f"""Assess the quality of the generated/inpainted image for this object: "{object_description}"
-
-The first image shows the original object (may have occlusions or missing parts).
-The second image shows the generated complete object.
-
-Please evaluate:
-1. Does the generated image complete the object naturally?
-2. Is the generated part realistic and coherent with the visible part?
-3. Is the quality sufficient for 3D reconstruction?
-4. Are there any artifacts, distortions, or unnatural features?
-
-Provide your assessment as a JSON object with score (0-10), passed (bool), reasoning (string), and issues (list)."""
-
-        try:
-            completion = self.client.chat.completions.create(
-                model=config.models.qwen_model,
-                messages=[{
-                    "role": "system",
-                    "content": [{
-                        "type": "text",
-                        "text": system_prompt
-                    }]
-                }, {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": original_url}
-                        },
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": inpainted_url}
-                        },
-                        {
-                            "type": "text",
-                            "text": user_prompt
-                        }
-                    ]
-                }]
-            )
-            
-            response_text = completion.choices[0].message.content
-            
-            # Parse JSON response
-            import json
-            # Clean up markdown code blocks if present
-            response_text = response_text.strip()
-            if response_text.startswith('```json'):
-                response_text = response_text[7:]
-            if response_text.startswith('```'):
-                response_text = response_text[3:]
-            if response_text.endswith('```'):
-                response_text = response_text[:-3]
-            response_text = response_text.strip()
-            
-            result = json.loads(response_text)
-            
-            # Ensure required fields exist
-            if 'passed' not in result:
-                result['passed'] = result.get('score', 0) >= 7.0
-            if 'issues' not in result:
-                result['issues'] = []
-            
+        payload = {
+            "original_image": image_to_base64(original_image),
+            "inpainted_image": image_to_base64(inpainted_image),
+            "object_description": object_description,
+        }
+        result = _run_qwen_cli("assess_inpainted_quality", payload)
+        if isinstance(result, dict):
+            if "passed" not in result:
+                result["passed"] = result.get("score", 0) >= 6.0
+            if "issues" not in result:
+                result["issues"] = []
             return result
-            
-        except json.JSONDecodeError as e:
-            print(f"Error parsing Qwen assessment response: {e}")
-            print(f"Response was: {response_text}")
-            # Default to failed assessment
-            return {
-                "passed": False,
-                "score": 0.0,
-                "reasoning": "Failed to parse assessment response",
-                "issues": ["Assessment parsing error"]
-            }
-        except Exception as e:
-            print(f"Error assessing image quality: {e}")
-            return {
-                "passed": False,
-                "score": 0.0,
-                "reasoning": f"Assessment error: {str(e)}",
-                "issues": ["Assessment system error"]
-            }
+        return {
+            "passed": False,
+            "score": 0.0,
+            "reasoning": "Assessment failed or returned invalid response",
+            "issues": ["Assessment error"]
+        }
 
 
 class TrellisClient:

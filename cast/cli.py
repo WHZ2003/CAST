@@ -125,8 +125,8 @@ Examples:
         "--mesh-provider",
         type=str,
         choices=["tripo3d", "trellis", "hunyuan"],
-        default="trellis",
-        help="Mesh provider (default: trellis). hunyuan uses Hunyuan3D-Omni for geometry with point cloud conditioning and Hunyuan3D-2.1 for texture painting"
+        default="tripo3d",
+        help="Mesh provider (default: tripo3d). hunyuan uses Hunyuan3D-Omni for geometry with point cloud conditioning and Hunyuan3D-2.1 for texture painting"
     )
 
     parser.add_argument(

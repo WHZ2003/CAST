@@ -117,6 +117,10 @@ class RenderCompareModule:
         self.num_azimuths = len(self.azimuths)
         self.num_rolls = len(self.rolls)
         self.total_views = self.num_elevations * self.num_azimuths * self.num_rolls
+
+        self._blender_available = hasattr(bpy, "ops") and hasattr(bpy.ops, "render")
+        if not self._blender_available:
+            print("Warning: Blender 'bpy.ops' is unavailable; render-and-compare will skip rendering and use fallback rotation")
         
         print(f"RenderCompareModule initialized with backend: {self.backend}")
         print(f"Total views: {self.total_views} ({self.num_elevations} elevations × {self.num_azimuths} azimuths × {self.num_rolls} rolls)")
@@ -145,8 +149,10 @@ class RenderCompareModule:
         self.orient_anything_model = OrientAnythingPredictor(cache_dir=cache_dir)
         print("Orient-Anything model loaded successfully")
         
-    def setup_blender_scene(self) -> None:
+    def setup_blender_scene(self) -> bool:
         """Setup Blender scene for rendering"""
+        if not self._blender_available:
+            return False
         
         # Clear existing objects more carefully
         bpy.ops.object.select_all(action='DESELECT')
@@ -192,6 +198,8 @@ class RenderCompareModule:
         world.use_nodes = True
         bg_node = world.node_tree.nodes["Background"]
         bg_node.inputs[0].default_value = (1, 1, 1, 1)  # White background
+
+        return True
         
     def import_mesh_to_blender(self, mesh: Mesh3D) -> str:
         """
@@ -434,8 +442,14 @@ class RenderCompareModule:
         Returns:
             List of rendered image paths
         """
+        if not self._blender_available:
+            print("Blender not available; skipping render-all-views")
+            return []
+
         print("Setting up Blender scene for rendering...")
-        self.setup_blender_scene()
+        if not self.setup_blender_scene():
+            print("Blender scene setup failed; skipping render-all-views")
+            return []
         
         print("Importing mesh to Blender...")
         self.import_mesh_to_blender(mesh)

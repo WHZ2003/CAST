@@ -338,7 +338,8 @@ class DetectionSegmentationModule:
     
     def run_segmentation(self, image: np.ndarray, detected_objects: List[DetectedObject],
                         output_dir: Optional[Path] = None, 
-                        use_sam_hq: bool = False) -> List[DetectedObject]:
+                        use_sam_hq: bool = False,
+                        skip_if_masked: bool = False) -> List[DetectedObject]:
         """
         Run segmentation on filtered detected objects
         
@@ -347,14 +348,19 @@ class DetectionSegmentationModule:
             detected_objects: List of detected objects (already filtered)
             output_dir: Optional directory to save intermediate results
             use_sam_hq: Use SAM-HQ instead of regular SAM
+            skip_if_masked: If True, skip SAM inference when masks already exist
             
         Returns:
             List of detected objects with segmentation masks
         """
-        print("Starting SAM segmentation pipeline...")
-        
-        # Run segmentation
-        segmented_objects = self.segment_objects(image, detected_objects, use_sam_hq)
+        already_masked = all(obj.mask is not None for obj in detected_objects)
+        if skip_if_masked and already_masked:
+            print("Skipping SAM segmentation; existing masks are available")
+            segmented_objects = detected_objects
+        else:
+            print("Starting SAM segmentation pipeline...")
+            # Run segmentation
+            segmented_objects = self.segment_objects(image, detected_objects, use_sam_hq)
         
         # Save intermediate results if output directory is provided
         if output_dir:
