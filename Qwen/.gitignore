@@ -1,0 +1,6 @@
+# qwen mode
+models/qwen/Qwen2.5-VL-7B-Instruct
+models/qwen/Qwen3-VL-4B-Instruct
+
+*.pth
+*.pyc
