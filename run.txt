@@ -1,0 +1,31 @@
+python -m cast.cli -i assets/inputs/doll2.png \
+  --output outputs \
+  --enable-generation \
+  --pose-estimation-backend pytorch \
+  --generation-provider qwen \
+  --mesh-provider 
+
+
+
+python -m cast.cli -i assets/inputs/doll2.png \
+ --output output \
+ --enable-generation \
+ --pose-estimation-backend pytorch \
+ --generation-provider qwen \
+ --mesh-provider tripo3d \
+ --render-and-compare \
+ --debug
+
+
+python -m cast.cli -i assets/inputs/Downtown1.jpg \
+ --output output \
+ --enable-generation \
+ --pose-estimation-backend pytorch \
+ --generation-provider qwen \
+ --mesh-provider tripo3d \
+ --render-and-compare \
+ --render-compare-backend orient_anything_v2 \
+ --debug
+
+
+python -m cast.cli -i assets/inputs/bicycle2.png --output output --render-and-compare --render-compare-backend orient_anything_v2 --pose-estimation-backend pytorch --debug

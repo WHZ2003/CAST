@@ -3,19 +3,207 @@ PyTorch-based Pose Optimization Module
 
 This module provides differentiable pose optimization using chamfer distance
 with support for RGB colors and 6D rotation representation.
+
+=============================================================================
+COORDINATE CONVENTION (CRITICAL - READ BEFORE MODIFYING)
+=============================================================================
+
+This module uses the COLUMN-VECTOR convention consistently:
+
+    X' = R @ (s * X) + t
+
+where:
+    - X is a point in the source/object frame (3,) column vector
+    - R is a 3x3 rotation matrix (object-to-camera)
+    - s is scale factor(s) - scalar or (3,) vector for per-axis scaling
+    - t is translation (3,) in the target/camera frame
+    - X' is the transformed point in the target/camera frame
+
+For BATCHED points stored as (N, 3) row-major arrays, this becomes:
+
+    X' = (X * s) @ R.T + t
+
+where X is (N, 3), and R.T is applied on the right.
+
+FRAME DEFINITIONS:
+- Source frame: Object's local coordinate system (mesh coordinates)
+- Target frame: Camera coordinate system (MoGe/OpenCV convention: X-right, Y-down, Z-forward)
+
+MoGe/OpenCV Coordinate System:
+    +X: right
+    +Y: down
+    +Z: forward (camera looks along +Z)
+
+The rotation R returned by render_compare.get_rotation_from_index is the
+object-to-camera rotation in MoGe/OpenCV camera coords, compatible with this module.
+
+SCALE APPLICATION:
+Scale is applied in the object's LOCAL frame BEFORE rotation:
+    X' = R @ diag(s) @ X + t  (column-vector)
+    X' = (X * s) @ R.T + t    (row-major batched)
+
+The 4x4 transformation matrix stores:
+    M[:3, :3] = R @ diag(s)   (scaled rotation)
+    M[:3, 3]  = t             (translation)
+    M[3, :]   = [0, 0, 0, 1]
+=============================================================================
 """
 
 import torch
 import torch.nn as nn
 import torch.optim as optim
 import numpy as np
+from pathlib import Path
+import json
+
 try:
-    from pytorch3d.loss import chamfer_distance
-except Exception as e: 
-    # TODO  
-    print("Pytorch3d is not installed, using custom chamfer distance")
-    pass 
-from typing import Optional, Tuple
+    from pytorch3d.loss import chamfer_distance as p3d_chamfer
+except Exception:
+    p3d_chamfer = None
+from typing import Optional, Tuple, Dict, Any
+
+
+# =============================================================================
+# TRANSFORM UTILITY FUNCTIONS (Single Source of Truth)
+# =============================================================================
+
+def apply_transform_batch(points: np.ndarray, R: np.ndarray, t: np.ndarray, 
+                          s: np.ndarray) -> np.ndarray:
+    """
+    Apply transformation to batched points using column-vector convention.
+    
+    Args:
+        points: (N, 3) array of points in source frame
+        R: (3, 3) rotation matrix (source-to-target)
+        t: (3,) translation vector in target frame
+        s: scalar or (3,) scale factors (applied in source frame)
+    
+    Returns:
+        (N, 3) transformed points in target frame
+        
+    Convention: X' = R @ (s * X) + t  =>  X' = (X * s) @ R.T + t (row-major)
+    """
+    s = np.atleast_1d(s)
+    if s.size == 1:
+        s = np.full(3, s[0])
+    scaled_points = points * s  # (N, 3) * (3,) broadcasts
+    rotated_points = scaled_points @ R.T  # (N, 3) @ (3, 3) -> (N, 3)
+    return rotated_points + t
+
+
+def apply_transform_single(point: np.ndarray, R: np.ndarray, t: np.ndarray,
+                           s: np.ndarray) -> np.ndarray:
+    """
+    Apply transformation to a single point using column-vector convention.
+    
+    Args:
+        point: (3,) point in source frame
+        R: (3, 3) rotation matrix
+        t: (3,) translation
+        s: scalar or (3,) scale
+    
+    Returns:
+        (3,) transformed point
+    """
+    s = np.atleast_1d(s)
+    if s.size == 1:
+        s = np.full(3, s[0])
+    return R @ (s * point) + t
+
+
+def invert_transform(R: np.ndarray, t: np.ndarray, s: np.ndarray
+                     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Compute the inverse transformation.
+    
+    Given X' = R @ (s * X) + t, compute R_inv, t_inv, s_inv such that:
+        X = R_inv @ (s_inv * X') + t_inv
+    
+    Args:
+        R: (3, 3) rotation matrix
+        t: (3,) translation
+        s: (3,) or scalar scale
+    
+    Returns:
+        (R_inv, t_inv, s_inv) tuple
+    """
+    s = np.atleast_1d(s)
+    if s.size == 1:
+        s = np.full(3, s[0])
+    
+    R_inv = R.T
+    s_inv = 1.0 / (s + 1e-8)
+    # X = R.T @ (X' - t) / s = R.T @ (1/s) @ (X' - t)
+    # But we want: X = R_inv @ (s_inv * X') + t_inv
+    # So: X = R.T @ (X'/s - t/s) = R.T @ (X'/s) - R.T @ (t/s)
+    # Therefore: t_inv = -R.T @ (t / s) = -R.T @ (t * s_inv)
+    t_inv = -R_inv @ (t * s_inv)
+    
+    return R_inv, t_inv, s_inv
+
+
+def compose_transforms(R1: np.ndarray, t1: np.ndarray, s1: np.ndarray,
+                       R2: np.ndarray, t2: np.ndarray, s2: np.ndarray
+                       ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Compose two transformations: T2 @ T1.
+    
+    Given T1: X' = R1 @ (s1 * X) + t1
+    and   T2: X'' = R2 @ (s2 * X') + t2
+    
+    Compute T_combined: X'' = R_c @ (s_c * X) + t_c
+    
+    Note: Scale composition with rotation is complex. This assumes
+    uniform scale or that scales are applied independently.
+    
+    Returns:
+        (R_combined, t_combined, s_combined)
+    """
+    s1 = np.atleast_1d(s1)
+    s2 = np.atleast_1d(s2)
+    if s1.size == 1:
+        s1 = np.full(3, s1[0])
+    if s2.size == 1:
+        s2 = np.full(3, s2[0])
+    
+    # X'' = R2 @ (s2 * (R1 @ (s1 * X) + t1)) + t2
+    #     = R2 @ (s2 * R1 @ (s1 * X) + s2 * t1) + t2
+    #     = R2 @ s2 @ R1 @ s1 @ X + R2 @ (s2 * t1) + t2
+    # For uniform scale: s_c = s1 * s2, R_c = R2 @ R1
+    # For non-uniform scale: this is approximate
+    
+    R_c = R2 @ R1
+    s_c = s1 * s2  # Element-wise (approximate for non-uniform)
+    t_c = R2 @ (s2 * t1) + t2
+    
+    return R_c, t_c, s_c
+
+
+def check_rotation_valid(R: np.ndarray, tol: float = 1e-4) -> Dict[str, float]:
+    """
+    Check if R is a valid rotation matrix.
+    
+    Returns dict with:
+        - det: determinant (should be +1)
+        - ortho_error: ||R.T @ R - I||_F (should be ~0)
+        - is_valid: bool
+    """
+    det = np.linalg.det(R)
+    ortho_error = np.linalg.norm(R.T @ R - np.eye(3), 'fro')
+    return {
+        'det': float(det),
+        'ortho_error': float(ortho_error),
+        'is_valid': abs(det - 1.0) < tol and ortho_error < tol
+    }
+
+def print_pointcloud_stats(name, pts, max_print=5):
+    print(f"\n[{name}]")
+    print(f"  shape: {pts.shape}")
+    print(f"  mean : {pts.mean(axis=0)}")
+    print(f"  min  : {pts.min(axis=0)}")
+    print(f"  max  : {pts.max(axis=0)}")
+    print(f"  range: {pts.max(axis=0) - pts.min(axis=0)}")
+    print(f"  sample points:\n{pts[:max_print]}")
 
 
 class PyTorchPoseOptimizer(nn.Module):
@@ -27,8 +215,12 @@ class PyTorchPoseOptimizer(nn.Module):
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         else:
             self.device = torch.device(device)
-        # load the predefined rotation matrices 
-        self.rot_matrices = torch.from_numpy(np.load("./assets/init_rot_matrices.npy")).float().to(self.device)
+        # Load predefined rotation matrices (robust to working directory).
+        rot_path = (Path(__file__).resolve().parents[2] / "assets" / "init_rot_matrices.npy")
+        if not rot_path.exists():
+            # Fallback to historical relative path
+            rot_path = (Path("./assets/init_rot_matrices.npy").resolve())
+        self.rot_matrices = torch.from_numpy(np.load(str(rot_path))).float().to(self.device)
         print(f"PyTorch pose optimizer using device: {self.device}")
     
     def chamfer_distance_3d(self, source_points: torch.Tensor, target_points: torch.Tensor,
@@ -74,14 +266,28 @@ class PyTorchPoseOptimizer(nn.Module):
             source_normals = source_normals[None]
             target_normals = target_normals[None]
 
-        # import ipdb; ipdb.set_trace()
-        losses, loss_normals = chamfer_distance(source, target, 
-            x_normals=source_normals, y_normals=target_normals, norm=1, batch_reduction=None, point_reduction=None)
-        loss_s2t, loss_t2s = losses 
-        weighted_loss = forward_weight * loss_s2t.mean() + backward_weight * loss_t2s.mean()
-        if loss_normals is not None:
-            weighted_loss += sum([normal_weight * loss_val.mean() for loss_val in loss_normals])
-        return weighted_loss
+        if p3d_chamfer is not None:
+            losses, loss_normals = p3d_chamfer(
+                source,
+                target,
+                x_normals=source_normals,
+                y_normals=target_normals,
+                norm=1,
+                batch_reduction=None,
+                point_reduction=None,
+            )
+            loss_s2t, loss_t2s = losses
+            weighted_loss = forward_weight * loss_s2t.mean() + backward_weight * loss_t2s.mean()
+            if loss_normals is not None:
+                weighted_loss += sum([normal_weight * loss_val.mean() for loss_val in loss_normals])
+            return weighted_loss
+
+        # Torch-only fallback (no normals support): use torch.cdist.
+        # source/target are shaped (1, N, D) and (1, M, D)
+        dist = torch.cdist(source, target, p=2)
+        loss_s2t = dist.min(dim=2).values  # (1, N)
+        loss_t2s = dist.min(dim=1).values  # (1, M)
+        return forward_weight * loss_s2t.mean() + backward_weight * loss_t2s.mean()
 
     def rotation_6d_to_matrix(self, rotation_6d: torch.Tensor) -> torch.Tensor:
         """
@@ -98,12 +304,13 @@ class PyTorchPoseOptimizer(nn.Module):
         a1 = rotation_6d[:3]
         a2 = rotation_6d[3:]
         
+        eps = 1e-8
         # Normalize first vector
-        b1 = a1 / torch.norm(a1, dim=0, keepdim=True)
+        b1 = a1 / (torch.norm(a1, dim=0, keepdim=True) + eps)
         
         # Gram-Schmidt orthogonalization
         b2 = a2 - torch.sum(b1 * a2, dim=0, keepdim=True) * b1
-        b2 = b2 / torch.norm(b2, dim=0, keepdim=True)
+        b2 = b2 / (torch.norm(b2, dim=0, keepdim=True) + eps)
         
         # Cross product for third vector
         b3 = torch.cross(b1, b2, dim=0)
@@ -124,7 +331,8 @@ class PyTorchPoseOptimizer(nn.Module):
             6D rotation representation (6,)
         """
         # Take first two columns of rotation matrix
-        rotation_6d = rotation_matrix[:2, :].flatten()
+        # Transpose to get column-major order: [col1_all, col2_all]
+        rotation_6d = rotation_matrix[:, :2].T.reshape(-1)
         return rotation_6d
 
     
@@ -159,7 +367,13 @@ class PyTorchPoseOptimizer(nn.Module):
     def apply_transformation(self, points: torch.Tensor, translation: torch.Tensor, 
                            rotation_matrix: torch.Tensor, scale: torch.Tensor, normals: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """
-        Apply transformation (rotation, scale, translation) to points
+        Apply transformation (rotation, scale, translation) to points using COLUMN-VECTOR convention:
+            X' = R @ (scale * X) + t
+        which is equivalent to:
+            X' = (R @ diag(scale)) @ X + t
+        
+        For row-major point arrays (N, 3), this becomes:
+            X' = (X * scale) @ R.T + t
         
         Args:
             points: Input points (N, 3)
@@ -172,17 +386,18 @@ class PyTorchPoseOptimizer(nn.Module):
             Transformed points (N, 3)
             Transformed normals (N, 3), optional
         """
-        # Apply scale
+        # Apply scale first (in object's local frame)
         if scale.dim() == 0:  # scalar
             scaled_points = points * scale
-        else:  # vector
+        else:  # vector scale (per-axis)
             scaled_points = points * scale.unsqueeze(0)
         
-        # Apply rotation
+        # Apply rotation: for column-vector convention X' = R @ X,
+        # with row-major points (N,3), we compute X' = X @ R.T (column-vector convention: X' = R @ X, implemented as X @ R.T for row-major)
         rotated_points = torch.matmul(scaled_points, rotation_matrix.T)
-        rotated_normals =  torch.matmul(normals, rotation_matrix.T) if normals is not None else None
+        rotated_normals = torch.matmul(normals, rotation_matrix.T) if normals is not None else None
         
-        # Apply translation
+        # Apply translation (in camera/world frame)
         transformed_points = rotated_points + translation.unsqueeze(0)
 
         return transformed_points, rotated_normals
@@ -195,7 +410,7 @@ class PyTorchPoseOptimizer(nn.Module):
                      initial_rotation: Optional[torch.Tensor] = None,
                      initial_scale: Optional[torch.Tensor] = None,
                      xyz_weight: float = 1.0, color_weight: float = 0.1,
-                     forward_weight: float = 1.0, backward_weight: float = 1.0, rot_reg_weight: float = 0.05, 
+                     forward_weight: float = 1.0, backward_weight: float = 1.0, rot_reg_weight: float = 1e-4, 
                      learning_rate: float = 0.001, num_iterations: int = 2500,
                      fix_rotation: bool = False,
                      verbose: bool = True) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
@@ -225,43 +440,86 @@ class PyTorchPoseOptimizer(nn.Module):
         Returns:
             Tuple of (optimized_translation, optimized_rotation_matrix, optimized_scale, final_loss)
         """
-        # Initialize translation parameter
-        if initial_translation is None:
-            translation = torch.zeros(3, device=self.device, requires_grad=True)
-        else:
-            translation = initial_translation.clone().detach().requires_grad_(True)
+        # =====================================================================
+        # ROBUST INITIALIZATION: Scale, Rotation, then Translation (centroid-based)
+        # This is CRITICAL to avoid global shift issues.
+        # =====================================================================
         
-        # Initialize 6D rotation parameter
+        eps = 1e-6
+
+        
+        
+        # Step 1: Initialize scale from point cloud extents if not provided
+        if initial_scale is None:
+            # Compute robust scale ratio using median distance to centroid
+            source_centroid = source_points.mean(dim=0)
+            target_centroid = target_points.mean(dim=0)
+            source_dists = torch.norm(source_points - source_centroid, dim=1)
+            target_dists = torch.norm(target_points - target_centroid, dim=1)
+            source_median = torch.median(source_dists)
+            target_median = torch.median(target_dists)
+            
+            # Scale ratio: how much to scale source to match target
+            init_s = float((target_median / (source_median + eps)).item())
+            # Clamp to sane range
+            init_s = max(0.05, min(20.0, init_s))
+        else:
+            if initial_scale.dim() == 0:
+                init_s = float(initial_scale.item())
+            else:
+                init_s = float(initial_scale.reshape(-1)[0].item())
+        init_s = max(init_s, eps)
+        log_scale = torch.tensor(np.log(init_s), device=self.device, requires_grad=True)
+        
+        # Step 2: Initialize 6D rotation parameter
         if initial_rotation is None:
             # Initialize as identity rotation in 6D representation
             rotation_6d = torch.tensor([1., 0., 0., 0., 1., 0.], device=self.device, requires_grad=True)
+            current_rotation = torch.eye(3, device=self.device)
         else:
             rotation_6d = self.matrix_to_rotation_6d(initial_rotation).requires_grad_(not fix_rotation)
+            current_rotation = initial_rotation.clone()
         
-        # Initialize scale parameter
-        if initial_scale is None:
-            # scale = torch.ones(3, device=self.device, requires_grad=True)
-            scale = torch.ones(1, device=self.device, requires_grad=True)
+        # Step 3: Initialize translation using CENTROID ALIGNMENT
+        # This is the key fix for global shift!
+        # Transform source centroid with current rotation and scale, then align to target centroid
+        # Convention: X' = R @ (s * X) + t  =>  t = X'_centroid - R @ (s * X_centroid)
+        if initial_translation is None:
+            source_centroid = source_points.mean(dim=0)
+            target_centroid = target_points.mean(dim=0)
+            
+            # Apply current rotation and scale to source centroid
+            # Using column-vector convention: R @ (s * c)
+            scaled_source_centroid = source_centroid * init_s
+            rotated_source_centroid = torch.matmul(current_rotation, scaled_source_centroid)
+            
+            # Translation to align centroids: t = target_centroid - R @ (s * source_centroid)
+            init_translation = target_centroid - rotated_source_centroid
+            translation = init_translation.clone().detach().requires_grad_(True)
+            
+            # Verification: after applying transform, source centroid should match target centroid
+            if verbose:
+                verify_centroid = rotated_source_centroid + init_translation
+                centroid_init_error = torch.norm(verify_centroid - target_centroid).item()
+                print(f"  [INIT] Centroid alignment verification error: {centroid_init_error:.6f}")
+                if centroid_init_error > 1e-4:
+                    print(f"  WARNING: Centroid init error is high! Check convention consistency.")
         else:
-            if initial_scale.dim() == 0:
-                # scale = torch.tensor([initial_scale, initial_scale, initial_scale], 
-                                #    device=self.device, requires_grad=True)
-                scale = torch.tensor(initial_scale[0], device=self.device, requires_grad=True)
-            else:
-                # scale = initial_scale.clone().detach().requires_grad_(True)
-                scale = torch.tensor(initial_scale[0], device=self.device, requires_grad=True)
+            translation = initial_translation.clone().detach().requires_grad_(True)
         
         # Setup optimizer - only include rotation if not fixed
-        if fix_rotation:
-            optimizer = optim.Adam([translation, scale], lr=learning_rate)
-        else:
-            optimizer = optim.Adam([translation, rotation_6d, scale], lr=learning_rate)
+        params = [translation, log_scale]
+        if not fix_rotation:
+            params.append(rotation_6d)
+        optimizer = optim.Adam(params, lr=learning_rate, betas=(0.9, 0.999), eps=1e-8)
+        # add learning rate decay here
+        
         scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=1000, gamma=0.95)
         
         best_loss = float('inf')
         best_translation = translation.clone()
         best_rotation_6d = rotation_6d.clone()
-        best_scale = scale.clone()
+        best_scale = torch.exp(log_scale).clone()
         
         if verbose:
             print(f"  Starting optimization with {num_iterations} iterations, from rotation 6d {rotation_6d.detach().cpu().numpy()}...")
@@ -271,6 +529,8 @@ class PyTorchPoseOptimizer(nn.Module):
             
             # Convert 6D rotation to rotation matrix
             rotation_matrix = self.rotation_6d_to_matrix(rotation_6d)
+
+            scale = torch.exp(log_scale) + eps
             
             # Transform source points
             transformed_source, transformed_source_normals = self.apply_transformation(source_points, translation, rotation_matrix, scale, normals=source_normals)
@@ -282,15 +542,19 @@ class PyTorchPoseOptimizer(nn.Module):
                 source_colors, target_colors,
                 forward_weight, backward_weight
             )
-            # add some reg loss for the rotation 
-            loss_rot_reg = torch.norm(rotation_matrix - torch.eye(3).type_as(rotation_matrix), p=2) * rot_reg_weight
+            # Rotation regularization (optional): do NOT pull towards identity.
+            # If an initial rotation is provided, gently regularize towards it; otherwise disable.
+            if rot_reg_weight > 0 and initial_rotation is not None:
+                loss_rot_reg = torch.norm(rotation_matrix - initial_rotation, p=2) * rot_reg_weight
+            else:
+                loss_rot_reg = rotation_matrix.new_tensor(0.0)
             loss = loss_chamfer + loss_rot_reg
             
             # Backward pass
             loss.backward()
             
             # Gradient clipping for stability
-            torch.nn.utils.clip_grad_norm_([translation, rotation_6d, scale], max_norm=5.0)
+            torch.nn.utils.clip_grad_norm_(params, max_norm=5.0)
             
             optimizer.step()
             scheduler.step()
@@ -300,7 +564,7 @@ class PyTorchPoseOptimizer(nn.Module):
                 best_loss = loss_chamfer.item()
                 best_translation = translation.clone().detach()
                 best_rotation_6d = rotation_6d.clone().detach()
-                best_scale = scale.clone().detach()
+                best_scale = (torch.exp(log_scale) + eps).clone().detach()
 
             if torch.isinf(loss_chamfer) or torch.isnan(loss_chamfer) or torch.isinf(loss_rot_reg) \
                 or torch.isnan(loss_rot_reg) or torch.isinf(loss) or torch.isnan(loss):
@@ -322,14 +586,16 @@ class PyTorchPoseOptimizer(nn.Module):
     def register_point_clouds(self, mesh_points: np.ndarray, scene_points: np.ndarray,
                               mesh_normals:Optional[np.ndarray] = None,  scene_normals: Optional[np.ndarray] = None, 
                              mesh_colors: Optional[np.ndarray] = None, scene_colors: Optional[np.ndarray] = None,
-                             use_colors: bool = True, xyz_weight: float = 1.0, color_weight: float = 0.1,
-                             forward_weight: float = 0.8, backward_weight: float = 1.2, rot_reg_weight: float = 0.5, 
+                             use_colors: bool = False, xyz_weight: float = 1.0, color_weight: float = 0.1,
+                             forward_weight: float = 0.8, backward_weight: float = 1.2, rot_reg_weight: float = 0.001, 
                              learning_rate: float = 0.01, num_iterations: int = 1000,
                              initial_transform: Optional[np.ndarray] = None,
                              downsample_target: int = 15000,
                              num_rotation_samples: int = 4,
                              fix_rotation: bool = False,
-                             verbose: bool = True) -> Tuple[np.ndarray, float, bool]:
+                             verbose: bool = True,
+                             debug_pose: bool = True,
+                             debug_output_dir: Optional[Path] = None) -> Tuple[np.ndarray, float, bool]:
         """
         Register mesh points to scene points using PyTorch optimization
         
@@ -353,10 +619,14 @@ class PyTorchPoseOptimizer(nn.Module):
             num_rotation_samples: Number of random rotation samples when initial rotation not provided
             fix_rotation: If True, keep rotation fixed during optimization
             verbose: Whether to print progress
+            debug_pose: If True, print detailed debug info about initialization and results
+            debug_output_dir: Directory to save debug point cloud files (ply/npz)
             
         Returns:
             Tuple of (transformation_matrix, final_loss, success)
         """
+
+        
         if num_rotation_samples > len(self.rot_matrices):
             raise ValueError(f"Number of rotation samples ({num_rotation_samples}) is greater than the number of predefined rotation matrices ({len(self.rot_matrices)})")
         
@@ -419,10 +689,43 @@ class PyTorchPoseOptimizer(nn.Module):
                 rotation_matrix = U @ Vt
             
             scale = S
-            
-            initial_translation = torch.tensor(translation, dtype=torch.float32, device=self.device)
+            # Handle near-zero translation
+            if np.linalg.norm(translation) < 1e-9:
+                initial_translation = None
+            else:
+                initial_translation = torch.tensor(translation, dtype=torch.float32, device=self.device)
+            # initial_translation = torch.tensor(translation, dtype=torch.float32, device=self.device)
             initial_rotation = torch.tensor(rotation_matrix, dtype=torch.float32, device=self.device)
             initial_scale = torch.tensor(scale, dtype=torch.float32, device=self.device)
+        
+        # =====================================================================
+        # DEBUG_POSE: Print detailed initialization info
+        # =====================================================================
+        if debug_pose:
+            src_centroid = source_points.mean(dim=0).cpu().numpy()
+            tgt_centroid = target_points.mean(dim=0).cpu().numpy()
+            print("\n" + "="*60)
+            print("DEBUG_POSE: Before optimization")
+            print("="*60)
+            print(f"  Source (mesh) centroid: {src_centroid}")
+            print(f"  Target (scene) centroid: {tgt_centroid}")
+            print(f"  Initial rotation provided: {initial_rotation is not None}")
+            if initial_rotation is not None:
+                print(f"  Initial rotation matrix:\n{initial_rotation.cpu().numpy()}")
+            print(f"  Initial scale provided: {initial_scale is not None}")
+            if initial_scale is not None:
+                print(f"  Initial scale: {initial_scale.cpu().numpy()}")
+            print(f"  Initial translation provided: {initial_translation is not None}")
+            if initial_translation is not None:
+                print(f"  Initial translation: {initial_translation.cpu().numpy()}")
+            
+            # Save raw point clouds for visual inspection
+            if debug_output_dir is not None:
+                debug_output_dir = Path(debug_output_dir)
+                debug_output_dir.mkdir(parents=True, exist_ok=True)
+                np.savez(debug_output_dir / "raw_source_points.npz", points=source_points.cpu().numpy())
+                np.savez(debug_output_dir / "raw_target_points.npz", points=target_points.cpu().numpy())
+                print(f"  Saved raw point clouds to {debug_output_dir}")
         
         try:
             # If initial rotation is not provided, use multi-start optimization with random rotations
@@ -496,11 +799,23 @@ class PyTorchPoseOptimizer(nn.Module):
             # Convert back to numpy and construct transformation matrix
             translation_np = final_translation.cpu().numpy()
             rotation_np = final_rotation.cpu().numpy()
-            scale_np = final_scale.cpu().numpy()
+            scale_np = np.asarray(final_scale.detach().cpu().numpy()).reshape(-1)
             
-            # Construct transformation matrix
+            # Construct transformation matrix in column-vector convention:
+            # x' = (R @ diag(scale)) @ x + t
+            # where scaled_rotation = R @ diag(scale)
+            # For uniform scale (scalar), this is R * s
+            # For non-uniform scale (vector), this is R @ diag(scale) = R * scale.reshape(1, 3)
+            #   (broadcasting: each column of R is scaled by corresponding scale element)
             transformation = np.eye(4)
-            transformation[:3, :3] = rotation_np * scale_np.reshape(-1, 1)
+            if scale_np.size == 1:
+                s = float(scale_np[0])
+                # R @ diag([s, s, s]) = R * s
+                transformation[:3, :3] = rotation_np * s
+            else:
+                # R @ diag(scale): column j of result = column j of R * scale[j]
+                # In numpy with broadcasting: rotation_np * scale_np.reshape(1, 3)
+                transformation[:3, :3] = rotation_np @ np.diag(scale_np)
             transformation[:3, 3] = translation_np
             
             # Calculate success based on loss improvement
@@ -508,8 +823,78 @@ class PyTorchPoseOptimizer(nn.Module):
             
             if verbose:
                 print(f"Registration complete. Final loss: {final_loss:.6f}")
+                # Print debug info about centroids alignment
+                src_centroid = source_points.mean(dim=0).cpu().numpy()
+                tgt_centroid = target_points.mean(dim=0).cpu().numpy()
+                # Apply final transform to source centroid
+                final_src_centroid = (rotation_np @ (scale_np * src_centroid)) + translation_np
+                centroid_error = np.linalg.norm(final_src_centroid - tgt_centroid)
+                print(f"  Source centroid: {src_centroid}")
+                print(f"  Target centroid: {tgt_centroid}")
+                print(f"  Transformed source centroid: {final_src_centroid}")
+                print(f"  Centroid alignment error: {centroid_error:.6f}")
             
-            return transformation, min(1.0, max(0.0, 1 - final_loss)), success
+            # =====================================================================
+            # DEBUG_POSE: Print detailed results and save transformed point clouds
+            # =====================================================================
+            if debug_pose:
+                src_centroid = source_points.mean(dim=0).cpu().numpy()
+                tgt_centroid = target_points.mean(dim=0).cpu().numpy()
+                final_src_centroid = (rotation_np @ (scale_np * src_centroid)) + translation_np
+                centroid_error = np.linalg.norm(final_src_centroid - tgt_centroid)
+                
+                # Check rotation validity
+                rot_check = check_rotation_valid(rotation_np)
+                
+                print("\n" + "="*60)
+                print("DEBUG_POSE: After optimization")
+                print("="*60)
+                print(f"  Final translation: {translation_np}")
+                print(f"  Final scale: {scale_np}")
+                print(f"  Final rotation matrix:\n{rotation_np}")
+                print(f"  Rotation det: {rot_check['det']:.6f}, ortho_error: {rot_check['ortho_error']:.6f}")
+                print(f"  Final centroids alignment error: {centroid_error:.6f}")
+                print(f"  Final chamfer loss: {final_loss:.6f}")
+                
+                # Save transformed point cloud and diagnostics
+                if debug_output_dir is not None:
+                    debug_output_dir = Path(debug_output_dir)
+                    debug_output_dir.mkdir(parents=True, exist_ok=True)
+                    
+                    # Apply transform to all source points
+                    src_pts_np = source_points.cpu().numpy()
+                    # x' = R @ (scale * x) + t  =>  (x * s) @ R.T + t for row-major
+                    transformed_src_pts = (src_pts_np * scale_np) @ rotation_np.T + translation_np
+                    
+                    # Save point clouds
+                    np.savez(debug_output_dir / "transformed_source_points.npz", 
+                             points=transformed_src_pts,
+                             raw_source=src_pts_np,
+                             target=target_points.cpu().numpy())
+                    
+                    # Save diagnostics JSON
+                    diagnostics = {
+                        "frame": "camera_moge",  # MoGe/OpenCV camera coords: X-right, Y-down, Z-forward
+                        "convention": "column_vector",  # X' = R @ (s * X) + t
+                        "source_centroid": src_centroid.tolist(),
+                        "target_centroid": tgt_centroid.tolist(),
+                        "transformed_source_centroid": final_src_centroid.tolist(),
+                        "centroid_alignment_error": float(centroid_error),
+                        "chamfer_loss": float(final_loss),
+                        "translation": translation_np.tolist(),
+                        "scale": scale_np.tolist(),
+                        "rotation_matrix": rotation_np.tolist(),
+                        "rotation_det": rot_check['det'],
+                        "rotation_ortho_error": rot_check['ortho_error'],
+                        "rotation_is_valid": bool(rot_check['is_valid']),
+                    }
+                    with open(debug_output_dir / "pose_diagnostics.json", 'w') as f:
+                        json.dump(diagnostics, f, indent=2)
+                    
+                    print(f"  Saved point clouds and diagnostics to {debug_output_dir}")
+                print("="*60 + "\n")
+            
+            return transformation, float(final_loss), success
             
         except Exception as e:
             if verbose:

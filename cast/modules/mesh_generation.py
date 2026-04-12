@@ -108,7 +108,8 @@ class MeshGenerationModule:
             f"object_{detected_object.id}_trellis.glb",  # TRELLIS
             f"object_{detected_object.id}_hunyuan_untextured.glb",  # Hunyuan
             f"object_{detected_object.id}_hunyuan.glb",  # Hunyuan with texture
-            f"object_{detected_object.id}.glb",  # Tripo3D
+            f"object_{detected_object.id}.glb",  # Tripo3D (legacy)
+            f"object_{detected_object.id}.obj",  # Tripo3D / TripoSR (OBJ format)
         ]
         
         for filename in possible_filenames:
@@ -173,13 +174,13 @@ class MeshGenerationModule:
                 model_url = result["result"]["pbr_model"]["url"]
                 print(f"  Downloading mesh from: {model_url}")
 
-                # Create output path
+                # Create output path - use .obj extension since TripoSR returns OBJ files
                 if output_dir:
                     mesh_dir = output_dir / "meshes"
                     mesh_dir.mkdir(exist_ok=True, parents=True)
-                    mesh_path = mesh_dir / f"object_{detected_object.id}.glb"
+                    mesh_path = mesh_dir / f"object_{detected_object.id}.obj"
                 else:
-                    mesh_path = Path(f"object_{detected_object.id}.glb")
+                    mesh_path = Path(f"object_{detected_object.id}.obj")
 
                 # Download mesh file
                 if self.tripo_client.download_model(model_url, mesh_path):
@@ -778,6 +779,7 @@ class MeshGenerationModule:
                                             **provider_kwargs)
         assert not any([mesh is None for mesh in meshes])
         # we also pair the mesh the input images
+        print("length of meshes: ", len(meshes), "length of detected objects: ", len(detected_objects))
         assert len(meshes) == len(detected_objects)
         for (mesh, obj) in zip(meshes, detected_objects):
             mesh.input_image = obj.generated_image

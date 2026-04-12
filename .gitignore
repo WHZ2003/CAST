@@ -71,6 +71,11 @@ Thumbs.db
 outputs/
 temp/
 models/
+output/
+.locks/
+models--facebook--dinov2-large/
+pytorch3d/
+
 
 # Model files
 *.pth

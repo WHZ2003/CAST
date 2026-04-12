@@ -214,7 +214,7 @@ class Tripo3DClient:
             "python", str(TRIPOSR_RUN),
             file_token,
             "--output-dir", str(output_dir),
-            "--model-save-format", "glb",
+            "--model-save-format", "obj",
         ]
 
         try:
@@ -224,7 +224,7 @@ class Tripo3DClient:
             self.tasks[job_id] = {"status": "failed", "error": exc.stderr}
             return job_id
 
-        mesh_path = output_dir / "0" / "mesh.glb"
+        mesh_path = output_dir / "0" / "mesh.obj"
         self.tasks[job_id] = {"status": "succeeded", "mesh_path": mesh_path}
         return job_id
 
@@ -680,7 +680,7 @@ class TrellisClient:
                     model_url = result["output"]["model_file"]
 
                     if output_dir:
-                        model_path = output_dir / f"object_{obj_ids[i]}_trellis.glb"
+                        model_path = output_dir / f"object_{obj_ids[i]}_trellis.obj"
                         if await self._download_model_async(model_url, model_path):
                             results.append(str(model_path))
                         else:
@@ -730,7 +730,7 @@ class TrellisClient:
                 model_url = result["output"]["model_file"]
 
                 if output_dir:
-                    model_path = output_dir / f"object_{obj_ids[i]}_trellis.glb"
+                    model_path = output_dir / f"object_{obj_ids[i]}_trellis.obj"
                     try:
                         with open(model_path, "wb") as f:
                             f.write(model_url.read())

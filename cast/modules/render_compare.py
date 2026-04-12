@@ -1,23 +1,73 @@
-"""
-Render-and-Compare Module for Rotation Estimation
+"""cast.modules.render_compare
 
-This module implements a render-and-compare approach for estimating object rotations
-when ICP fails. It uses Blender to render the mesh from multiple viewpoints and 
-uses Qwen-VL or CLIP to find the best matching orientation.
+Render-and-Compare Module for Rotation Estimation.
+
+This module uses OpenCV-based rendering to match MoGe V2's coordinate system.
+
+Coordinate System (MoGe/OpenCV):
+    +X: right
+    +Y: down  
+    +Z: forward (into scene, camera looks along +Z)
 """
-import sys 
+import sys
 import numpy as np
 import cv2
 from typing import List, Tuple
 from pathlib import Path
 import os
-from io import StringIO
-import bpy
+import importlib
 
 import torch
 from transformers import CLIPProcessor, CLIPModel
 
-# Try to import Orient-Anything
+# Import our OpenCV-based renderer
+from .opencv_renderer import OpenCVMeshRenderer, normalize_mesh_for_rendering
+
+# Blender is optional. Import lazily only if explicitly requested.
+bpy = None
+BLENDER_AVAILABLE = False
+
+
+def _try_import_blender() -> bool:
+    global bpy, BLENDER_AVAILABLE
+    if BLENDER_AVAILABLE and bpy is not None:
+        return True
+    try:
+        bpy = importlib.import_module("bpy")
+        BLENDER_AVAILABLE = True
+        return True
+    except Exception:
+        bpy = None
+        BLENDER_AVAILABLE = False
+        return False
+
+# OpenCV renderer is always available
+OPENCV_RENDERER_AVAILABLE = True
+
+# PyTorch3D is now optional (kept for backward compatibility)
+try:
+    from pytorch3d.structures import Meshes
+    from pytorch3d.renderer import (
+        FoVPerspectiveCameras,
+        MeshRenderer,
+        MeshRasterizer,
+        PointLights,
+        RasterizationSettings,
+        SoftPhongShader,
+        Materials,
+        TexturesVertex,
+        BlendParams,
+        look_at_view_transform,
+    )
+    PYTORCH3D_AVAILABLE = True
+except ImportError as e:
+    PYTORCH3D_AVAILABLE = False
+    Meshes = FoVPerspectiveCameras = MeshRenderer = MeshRasterizer = PointLights = None
+    RasterizationSettings = SoftPhongShader = Materials = TexturesVertex = BlendParams = None
+    look_at_view_transform = None
+    print(f"Note: PyTorch3D renderer unavailable (using OpenCV renderer): {e}")
+
+# Try to import Orient-Anything (v1)
 try:
     orient_anything_path = Path(__file__).parent.parent.parent / "thirdparty" / "Orient-Anything"
     if orient_anything_path.exists() and str(orient_anything_path) not in sys.path:
@@ -28,50 +78,27 @@ except ImportError as e:
     OrientAnythingPredictor = None
     print(f"Warning: Orient-Anything not available: {e}")
 
+# Try to import Orient-Anything V2 (uses subprocess, no import conflicts)
+try:
+    orient_anything_v2_path = Path(__file__).parent.parent.parent / "thirdparty" / "Orient_Anything_v2"
+    if orient_anything_v2_path.exists():
+        if str(orient_anything_v2_path) not in sys.path:
+            sys.path.insert(0, str(orient_anything_v2_path))
+        from orient_anything_v2_wrapper import OrientAnythingV2Predictor, ORIENT_ANYTHING_V2_AVAILABLE
+    else:
+        ORIENT_ANYTHING_V2_AVAILABLE = False
+        OrientAnythingV2Predictor = None
+        print(f"Warning: Orient-Anything V2 path not found: {orient_anything_v2_path}")
+except Exception as e:
+    ORIENT_ANYTHING_V2_AVAILABLE = False
+    OrientAnythingV2Predictor = None
+    print(f"Warning: Orient-Anything V2 not available: {e}")
+
 from ..core.common import Mesh3D, DetectedObject
 from ..utils.api_clients import QwenVLClient
 from ..utils.image_utils import load_image
 
-NUM_DEBUG = 2
-
-class SuppressOutput:
-    """Enhanced context manager to suppress Blender rendering output"""
-    
-    def __enter__(self):
-        # Store original file descriptors
-        self._original_stdout = sys.stdout
-        self._original_stderr = sys.stderr
-        
-        # Redirect Python stdout/stderr
-        sys.stdout = StringIO()
-        sys.stderr = StringIO()
-        
-        # Also redirect OS-level stdout/stderr (for C/C++ output)
-        self._stdout_fd = os.dup(1)
-        self._stderr_fd = os.dup(2)
-        
-        # Create null file descriptor
-        self._devnull = os.open(os.devnull, os.O_WRONLY)
-        
-        # Redirect file descriptors
-        os.dup2(self._devnull, 1)
-        os.dup2(self._devnull, 2)
-        
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        # Restore OS-level stdout/stderr
-        os.dup2(self._stdout_fd, 1)
-        os.dup2(self._stderr_fd, 2)
-        
-        # Close file descriptors
-        os.close(self._stdout_fd)
-        os.close(self._stderr_fd)
-        os.close(self._devnull)
-        
-        # Restore Python stdout/stderr
-        sys.stdout = self._original_stdout
-        sys.stderr = self._original_stderr
+NUM_DEBUG = None
 
 class RenderCompareModule:
     """Module for rotation estimation using render-and-compare approach"""
@@ -81,15 +108,17 @@ class RenderCompareModule:
         Initialize the render-and-compare module
         
         Args:
-            backend: Backend to use for orientation matching ("qwen", "clip", or "orient_anything")
+            backend: Backend to use for orientation matching ("qwen", "clip", "orient_anything", or "orient_anything_v2")
         """
         self.backend = backend.lower()
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         
         # Initialize backend-specific models
         self.qwen_client = None
         self.clip_model = None
         self.clip_processor = None
         self.orient_anything_model = None
+        self.orient_anything_v2_model = None
         
         if self.backend == "qwen":
             self.qwen_client = QwenVLClient()
@@ -97,20 +126,27 @@ class RenderCompareModule:
             self._initialize_clip()
         elif self.backend == "orient_anything":
             self._initialize_orient_anything()
+        elif self.backend == "orient_anything_v2":
+            self._initialize_orient_anything_v2()
         else:
-            raise ValueError(f"Unknown backend: {backend}. Choose 'qwen', 'clip', or 'orient_anything'")
+            raise ValueError(f"Unknown backend: {backend}. Choose 'qwen', 'clip', 'orient_anything', or 'orient_anything_v2'")
         
         # Rendering parameters
         self.image_size = 384    # Size of each rendered image
         
         # Elevation angles (in degrees)
-        self.elevations = [-90., -60, -30., 0., 30., 60, 90.][:NUM_DEBUG]  # Low, medium, high viewpoints
+        self.elevations = [ -60., -30., 0., 30., 60.]  # Low, medium, high viewpoints
         
         # Azimuth angles (in degrees) - evenly distributed around object
-        self.azimuths = [i * 45 for i in range(8)][:NUM_DEBUG]  # 0, 45, 90, 135, 180, 225, 270, 315
+        self.azimuths   = [i * 45 for i in range(8)]  # 0, 45, 90, 135, 180, 225, 270, 315
         
         # Roll angles (in degrees) - camera rotation around viewing axis
-        self.rolls = [0., 90., 180., 270.][:NUM_DEBUG]  # 4 roll angles
+        self.rolls      = [0., 90., 180., 270.]  # 4 roll angles
+
+        if NUM_DEBUG is not None:
+            self.elevations = self.elevations[:NUM_DEBUG]
+            self.azimuths   = self.azimuths[:NUM_DEBUG]
+            self.rolls      = self.rolls[:NUM_DEBUG]
         
         # Calculated counts
         self.num_elevations = len(self.elevations)
@@ -118,13 +154,135 @@ class RenderCompareModule:
         self.num_rolls = len(self.rolls)
         self.total_views = self.num_elevations * self.num_azimuths * self.num_rolls
 
-        self._blender_available = hasattr(bpy, "ops") and hasattr(bpy.ops, "render")
-        if not self._blender_available:
-            print("Warning: Blender 'bpy.ops' is unavailable; render-and-compare will skip rendering and use fallback rotation")
+        # ------------------------------------------------------------------
+        # Coordinate system conventions (UNIFIED with MoGe V2)
+        # ------------------------------------------------------------------
+        # We now use MoGe/OpenCV coordinate convention:
+        #   +X: right, +Y: down, +Z: forward (camera looks along +Z)
+        #
+        # This matches the point cloud coordinate system from depth estimation,
+        # eliminating the need for coordinate conversions between rendering
+        # and depth data.
+        #
+        # The rotation returned by this module is the object-to-camera rotation
+        # in the MoGe/OpenCV camera frame.
+        # ------------------------------------------------------------------
+
+        # Initialize OpenCV renderer (always available)
+        self._opencv_renderer = OpenCVMeshRenderer(image_size=self.image_size)
+        self._renderer_available = True  # OpenCV renderer is always available
+        
+        # Keep PyTorch3D initialization for backward compatibility (optional)
+        self._pytorch3d_available = PYTORCH3D_AVAILABLE
+        if self._pytorch3d_available:
+            self._initialize_pytorch3d_renderer()
         
         print(f"RenderCompareModule initialized with backend: {self.backend}")
+        print(f"Renderer: OpenCV (MoGe-compatible coordinates)")
         print(f"Total views: {self.total_views} ({self.num_elevations} elevations × {self.num_azimuths} azimuths × {self.num_rolls} rolls)")
     
+    def _view_indices_from_linear(self, index: int) -> Tuple[int, int, int]:
+        """Convert linear index into (elevation, azimuth, roll) indices."""
+        views_per_elevation = self.num_azimuths * self.num_rolls
+        elev_idx = index // views_per_elevation
+        remainder = index % views_per_elevation
+        azim_idx = remainder // self.num_rolls
+        roll_idx = remainder % self.num_rolls
+        return elev_idx, azim_idx, roll_idx
+
+    def _view_angles_from_index(self, index: int) -> Tuple[float, float, float]:
+        """Return (elevation, azimuth, roll) angles for a given view index."""
+        elev_idx, azim_idx, roll_idx = self._view_indices_from_linear(index)
+        elevation = self.elevations[elev_idx]
+        azimuth = self.azimuths[azim_idx]
+        roll = self.rolls[roll_idx]
+        return elevation, azimuth, roll
+
+    def verify_coordinate_conversion(self) -> None:
+        """
+        Debug utility: Print transformed axes for a known view to verify
+        coordinate system conversion is correct.
+        
+        For elev=0, azim=0, roll=0:
+        - In OpenGL camera frame, the camera looks down -Z
+        - Object's +X should appear to the right in the image
+        - Object's +Y should appear up in the image
+        - Object's -Z should be into the screen (towards camera)
+        """
+        if not self._renderer_available:
+            print("Cannot verify: PyTorch3D not available")
+            return
+        
+        print("\n" + "="*60)
+        print("COORDINATE CONVERSION VERIFICATION")
+        print("="*60)
+        
+        # Test with canonical view (elev=0, azim=0, roll=0)
+        R_p3d, T_p3d = look_at_view_transform(
+            dist=self.camera_distance,
+            elev=0.0,
+            azim=0.0,
+            degrees=True,
+            device=self.device,
+        )
+        
+        R_gl = (self._C_P3D_TO_GL @ R_p3d[0]).cpu().numpy()
+        T_gl = (self._C_P3D_TO_GL @ T_p3d[0]).cpu().numpy()
+        
+        # Unit axes in object frame
+        X_obj = np.array([1, 0, 0])
+        Y_obj = np.array([0, 1, 0])
+        Z_obj = np.array([0, 0, 1])
+        
+        # Transform to camera frame (OpenGL)
+        X_cam = R_gl @ X_obj
+        Y_cam = R_gl @ Y_obj
+        Z_cam = R_gl @ Z_obj
+        
+        print(f"PyTorch3D camera frame: +X left, +Y up, +Z forward")
+        print(f"OpenGL camera frame: +X right, +Y up, -Z forward")
+        print(f"Conversion matrix C = diag([-1, 1, -1])")
+        print()
+        print(f"For view elev=0, azim=0, roll=0:")
+        print(f"  R_p3d:\n{R_p3d[0].cpu().numpy()}")
+        print(f"  T_p3d: {T_p3d[0].cpu().numpy()}")
+        print(f"  R_gl:\n{R_gl}")
+        print(f"  T_gl: {T_gl}")
+        print()
+        print(f"Object axes in camera (OpenGL) frame:")
+        print(f"  Object +X -> Camera: {X_cam} (expect ~[1,0,0] = right)")
+        print(f"  Object +Y -> Camera: {Y_cam} (expect ~[0,1,0] = up)")
+        print(f"  Object +Z -> Camera: {Z_cam} (expect ~[0,0,-1] = into screen)")
+        print()
+        
+        # Sanity check
+        if np.allclose(X_cam, [1, 0, 0], atol=0.1):
+            print("✓ X-axis transformation looks correct")
+        else:
+            print("✗ WARNING: X-axis transformation may be incorrect!")
+        
+        print("="*60 + "\n")
+
+    def _initialize_pytorch3d_renderer(self) -> None:
+        """Configure PyTorch3D renderer components"""
+        self.raster_settings = RasterizationSettings(
+            image_size=self.image_size,
+            blur_radius=0.0,
+            faces_per_pixel=1,
+            cull_backfaces=True,
+            bin_size=0,
+            max_faces_per_bin=200000,
+        )
+        # Simple white background with soft specular lighting
+        self.blend_params = BlendParams(background_color=(1.0, 1.0, 1.0))
+        self.lights = PointLights(device=self.device, location=[[2.0, 2.0, 2.0]])
+        self.materials = Materials(
+            device=self.device,
+            specular_color=[[0.3, 0.3, 0.3]],
+            shininess=32.0,
+        )
+        self.camera_distance = 2.4
+
     def _initialize_clip(self):
         """Initialize CLIP model and processor"""
         print("Loading CLIP model...")
@@ -133,7 +291,6 @@ class RenderCompareModule:
         self.clip_processor = CLIPProcessor.from_pretrained(model_name)
         
         # Move to GPU if available
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.clip_model = self.clip_model.to(self.device)
         self.clip_model.eval()
         
@@ -148,292 +305,94 @@ class RenderCompareModule:
         cache_dir = str(Path(__file__).parent.parent.parent / "thirdparty" / "Orient-Anything")
         self.orient_anything_model = OrientAnythingPredictor(cache_dir=cache_dir)
         print("Orient-Anything model loaded successfully")
+    
+    def _initialize_orient_anything_v2(self):
+        """Initialize Orient-Anything V2 model (VGGT-based)"""
+        if not ORIENT_ANYTHING_V2_AVAILABLE:
+            raise RuntimeError("Orient-Anything V2 is not available. Please install the required dependencies.")
         
-    def setup_blender_scene(self) -> bool:
-        """Setup Blender scene for rendering"""
-        if not self._blender_available:
-            return False
-        
-        # Clear existing objects more carefully
-        bpy.ops.object.select_all(action='DESELECT')
-        
-        # Delete all mesh objects
-        for obj in bpy.context.scene.objects:
-            if obj.type in ['MESH', 'CAMERA', 'LIGHT']:
-                bpy.data.objects.remove(obj, do_unlink=True)
-        
-        # Set up camera
-        bpy.ops.object.camera_add(location=(3, 0, 1))
-        camera = bpy.context.object
-        camera.name = "RenderCamera"
-        
-        # Set camera as active camera for the scene
-        bpy.context.scene.camera = camera
-        
-        # Set up lighting - three-point lighting setup
-        # Key light
-        bpy.ops.object.light_add(type='SUN', location=(2, 2, 3))
-        key_light = bpy.context.object
-        key_light.data.energy = 3.0
-        
-        # Fill light
-        bpy.ops.object.light_add(type='SUN', location=(-1, 1, 2))
-        fill_light = bpy.context.object
-        fill_light.data.energy = 1.5
-        
-        # Back light
-        bpy.ops.object.light_add(type='SUN', location=(0, -2, 1))
-        back_light = bpy.context.object
-        back_light.data.energy = 1.0
-        
-        # Set render settings
-        bpy.context.scene.render.engine = 'CYCLES'
-        bpy.context.scene.render.resolution_x = self.image_size
-        bpy.context.scene.render.resolution_y = self.image_size
-        bpy.context.scene.render.resolution_percentage = 100
-        bpy.context.scene.cycles.samples = 64  # Good quality/speed balance
-        
-        # Set background to white
-        world = bpy.context.scene.world
-        world.use_nodes = True
-        bg_node = world.node_tree.nodes["Background"]
-        bg_node.inputs[0].default_value = (1, 1, 1, 1)  # White background
-
-        return True
-        
-    def import_mesh_to_blender(self, mesh: Mesh3D) -> str:
-        """
-        Import mesh to Blender scene using GLB file if available
-        
-        Args:
-            mesh: 3D mesh to import
-            
-        Returns:
-            Name of the imported object
-        """
-        # Try to import from GLB file first (preserves materials and textures)
-        if mesh.file_path and mesh.file_path.exists() and mesh.file_path.suffix.lower() == '.glb':
-            return self._import_glb_file(mesh.file_path)
+        print("Loading Orient-Anything V2 model...")
+        cache_dir = str(Path(__file__).parent.parent.parent / "thirdparty" / "Orient_Anything_v2")
+        # Note: remove_background=False to match app.py test setting
+        self.orient_anything_v2_model = OrientAnythingV2Predictor(cache_dir=cache_dir, remove_background=False)
+        print("Orient-Anything V2 model loaded successfully")
+    
+    def _mesh3d_to_pytorch3d(self, mesh: Mesh3D) -> object:
+        """Convert Mesh3D dataclass to PyTorch3D Meshes structure"""
+        if not self._renderer_available:
+            raise RuntimeError("PyTorch3D renderer is unavailable")
+        verts = torch.from_numpy(mesh.vertices.astype(np.float32)).unsqueeze(0).to(self.device)
+        faces = torch.from_numpy(mesh.faces.astype(np.int64)).unsqueeze(0).to(self.device)
+        if mesh.textures is not None and mesh.textures.shape[0] == mesh.vertices.shape[0]:
+            colors = mesh.textures.astype(np.float32)
         else:
-            # Fallback to raw mesh data import
-            return self._import_raw_mesh(mesh)
-    
-    def _import_glb_file(self, glb_path: Path) -> str:
-        """
-        Import GLB file to Blender scene
-        
-        Args:
-            glb_path: Path to GLB file
-            
-        Returns:
-            Name of the imported object
-        """
+            colors = np.full_like(mesh.vertices, 0.8, dtype=np.float32)
+
+        colors = colors.reshape(mesh.vertices.shape[0], -1)
+        if colors.shape[1] < 3:
+            pad = np.repeat(colors[:, -1:], 3 - colors.shape[1], axis=1)
+            colors = np.concatenate([colors, pad], axis=1)
+        elif colors.shape[1] > 3:
+            colors = colors[:, :3]
+
+        verts_features = torch.from_numpy(colors).unsqueeze(0).to(self.device)
+        textures = TexturesVertex(verts_features=verts_features)
+        return Meshes(verts=verts, faces=faces, textures=textures).to(self.device)
+
+    def _build_renderer(self, cameras: object) -> object:
+        rasterizer = MeshRasterizer(cameras=cameras, raster_settings=self.raster_settings)
+        shader = SoftPhongShader(
+            device=self.device,
+            cameras=cameras,
+            lights=self.lights,
+            materials=self.materials,
+            blend_params=self.blend_params,
+        )
+        return MeshRenderer(rasterizer=rasterizer, shader=shader)
+
+    def _create_camera(self, elevation: float, azimuth: float, roll: float) -> object:
+        R, T = look_at_view_transform(
+            dist=self.camera_distance,
+            elev=elevation,
+            azim=azimuth,
+            degrees=True,
+            device=self.device,
+        )
+        if abs(roll) > 1e-3:
+            roll_rad = np.deg2rad(roll)
+            cos_phi = np.cos(roll_rad)
+            sin_phi = np.sin(roll_rad)
+            roll_matrix = torch.tensor(
+                [[[cos_phi, -sin_phi, 0.0],
+                  [sin_phi,  cos_phi, 0.0],
+                  [0.0,      0.0,     1.0]]],
+                dtype=torch.float32,
+                device=self.device,
+            )
+            R = torch.bmm(roll_matrix, R)
+        return FoVPerspectiveCameras(device=self.device, R=R, T=T)
+
+    def _render_single_view(self, mesh: object, elevation: float, azimuth: float, roll: float,
+                             output_path: str) -> bool:
         try:
-            # Import GLB file
-            bpy.ops.import_scene.gltf(filepath=str(glb_path))
-            
-            # Get the imported object (should be the last selected object)
-            imported_objects = [obj for obj in bpy.context.selected_objects if obj.type == 'MESH']
-            
-            if not imported_objects:
-                print(f"Warning: No mesh objects found in GLB file {glb_path}")
-                return self._create_fallback_object()
-            
-            # Use the first mesh object
-            obj = imported_objects[0]
-            obj.name = "ObjectToRender"
-            
-            # Center the object at origin
-            bpy.context.view_layer.objects.active = obj
-            bpy.ops.object.origin_set(type='GEOMETRY_ORIGIN')
-            obj.location = (0, 0, 0)
-            
-            print(f"Successfully imported GLB file: {glb_path}")
-            return obj.name
-            
+            cameras = self._create_camera(elevation, azimuth, roll)
+            renderer = self._build_renderer(cameras)
+            images = renderer(mesh)
+            # Convert RGBA to uint8 BGR for OpenCV
+            image_rgb = images[0, ..., :3].clamp(0.0, 1.0).cpu().numpy()
+            image_bgr = cv2.cvtColor((image_rgb * 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+            cv2.imwrite(output_path, image_bgr)
+            return True
         except Exception as e:
-            print(f"Error importing GLB file {glb_path}: {e}")
-            return self._create_fallback_object()
-    
-    def _import_raw_mesh(self, mesh: Mesh3D) -> str:
-        """
-        Import raw mesh data to Blender (fallback method)
-        
-        Args:
-            mesh: 3D mesh with vertices and faces
-            
-        Returns:
-            Name of the imported object
-        """
-        try:
-            # Create mesh in Blender
-            mesh_data = bpy.data.meshes.new("ObjectMesh")
-            mesh_data.from_pydata(mesh.vertices.tolist(), [], mesh.faces.tolist())
-            mesh_data.update()
-            
-            # Create object
-            obj = bpy.data.objects.new("ObjectToRender", mesh_data)
-            bpy.context.collection.objects.link(obj)
-            
-            # Center the object at origin
-            bpy.context.view_layer.objects.active = obj
-            bpy.ops.object.origin_set(type='GEOMETRY_ORIGIN')
-            obj.location = (0, 0, 0)
-            
-            # Add material for better rendering (since raw mesh has no materials)
-            material = bpy.data.materials.new(name="ObjectMaterial")
-            material.use_nodes = True
-            
-            # Set up basic material
-            bsdf = material.node_tree.nodes["Principled BSDF"]
-            bsdf.inputs[0].default_value = (0.8, 0.8, 0.8, 1.0)  # Base color
-            bsdf.inputs[4].default_value = 0.5  # Metallic
-            bsdf.inputs[7].default_value = 0.3  # Roughness
-            
-            obj.data.materials.append(material)
-            
-            print("Imported raw mesh data (no textures/materials from GLB)")
-            return obj.name
-            
-        except Exception as e:
-            print(f"Error importing raw mesh: {e}")
-            return self._create_fallback_object()
-    
-    def _create_fallback_object(self) -> str:
-        """Create a simple fallback object when import fails"""
-        try:
-            bpy.ops.mesh.primitive_cube_add(location=(0, 0, 0))
-            obj = bpy.context.object
-            obj.name = "FallbackObject"
-            return obj.name
-        except Exception:
-            return "Cube"  # Default cube should exist
-    
-    def set_camera_position(self, elevation: float, azimuth: float, roll: float = 0.0, distance: float = 2.4) -> None:
-        """
-        Set camera position based on spherical coordinates with roll
-        
-        Args:
-            elevation: Elevation angle in degrees
-            azimuth: Azimuth angle in degrees
-            roll: Roll angle in degrees (camera rotation around viewing axis)
-            distance: Distance from object center
-        """
-        camera = bpy.data.objects.get("RenderCamera")
-        if camera is None:
-            print("Warning: RenderCamera not found, creating new camera")
-            bpy.ops.object.camera_add(location=(3, 0, 1))
-            camera = bpy.context.object
-            camera.name = "RenderCamera"
-            bpy.context.scene.camera = camera
-        
-        # Convert to radians
-        elev_rad = np.radians(elevation)
-        azim_rad = np.radians(azimuth)
-        roll_rad = np.radians(roll)
-        
-        # Spherical to Cartesian conversion (Blender Z-up coordinates)
-        x = distance * np.cos(elev_rad) * np.cos(azim_rad)
-        y = distance * np.cos(elev_rad) * np.sin(azim_rad)
-        z = distance * np.sin(elev_rad)
-        
-        camera.location = (x, y, z)
-        
-        # Calculate camera rotation to look at origin
-        direction = np.array([0, 0, 0]) - np.array([x, y, z])  # Look at origin
-        direction = direction / np.linalg.norm(direction)
-        
-        # Get base rotation (looking at origin)
-        base_rotation = self._look_at_rotation(direction)
-        
-        # Apply roll rotation around the viewing axis (local Z-axis of camera)
-        # We need to convert Euler angles to rotation matrix, apply roll, and convert back
-        from scipy.spatial.transform import Rotation
-        rot_base = Rotation.from_euler('xyz', base_rotation)
-        rot_roll = Rotation.from_euler('z', roll_rad)
-        
-        # Combine: first look at origin, then roll around viewing axis
-        combined_rotation = rot_base * rot_roll
-        camera.rotation_euler = combined_rotation.as_euler('xyz')
-        
-        # Ensure camera is set as active camera
-        bpy.context.scene.camera = camera
-    
-    def _look_at_rotation(self, direction: np.ndarray) -> Tuple[float, float, float]:
-        """
-        Calculate Euler rotation to look in given direction
-        
-        Args:
-            direction: Normalized direction vector
-            
-        Returns:
-            Euler angles (x, y, z) in radians
-        """
-        # Calculate rotation to align -Z axis (camera forward) with direction
-        z_axis = -direction
-        
-        # Calculate Y axis (up vector)
-        world_up = np.array([0, 0, 1])
-        if abs(np.dot(z_axis, world_up)) > 0.99:
-            world_up = np.array([0, 1, 0])
-        
-        x_axis = np.cross(world_up, z_axis)
-        x_axis = x_axis / np.linalg.norm(x_axis)
-        
-        y_axis = np.cross(z_axis, x_axis)
-        
-        # Create rotation matrix
-        rot_matrix = np.column_stack([x_axis, y_axis, z_axis])
-        
-        # Convert to Euler angles
-        from scipy.spatial.transform import Rotation
-        r = Rotation.from_matrix(rot_matrix)
-        return tuple(r.as_euler('xyz'))
-    
-    def render_single_view(self, elevation: float, azimuth: float, roll: float,
-                          output_path: str) -> bool:
-        """
-        Render single view of the object
-        
-        Args:
-            elevation: Elevation angle in degrees
-            azimuth: Azimuth angle in degrees
-            roll: Roll angle in degrees
-            output_path: Path to save rendered image
-            
-        Returns:
-            True if rendering successful
-        """
-        try:
-            # Set camera position
-            self.set_camera_position(elevation, azimuth, roll)
-            
-            # Ensure we have a valid camera set
-            if bpy.context.scene.camera is None:
-                print("Error: No active camera in scene")
-                return False
-            
-            # Set output path
-            bpy.context.scene.render.filepath = output_path
-            
-            # Render
-            with SuppressOutput():
-                bpy.ops.render.render(write_still=True)
-            
-            # Verify file was created
-            if os.path.exists(output_path):
-                return True
-            else:
-                print(f"Warning: Render completed but file not found at {output_path}")
-                return False
-            
-        except Exception as e:
-            print(f"Error rendering view (elev={elevation}, azim={azimuth}): {e}")
+            print(f"Error rendering view (elev={elevation}, azim={azimuth}, roll={roll}): {e}")
             return False
-    
-    def render_all_views(self, mesh: Mesh3D, output_dir: Path) -> List[str]:
+
+    def _render_all_views_opencv(self, mesh: Mesh3D, output_dir: Path) -> List[str]:
         """
-        Render all viewpoints of the mesh
+        Render all viewpoints of the mesh using OpenCV renderer.
+        
+        This renderer uses MoGe/OpenCV coordinate convention:
+            +X: right, +Y: down, +Z: forward
         
         Args:
             mesh: 3D mesh to render
@@ -442,32 +401,92 @@ class RenderCompareModule:
         Returns:
             List of rendered image paths
         """
-        if not self._blender_available:
-            print("Blender not available; skipping render-all-views")
+        # Normalize mesh for rendering
+        vertices_norm, norm_info = normalize_mesh_for_rendering(mesh.vertices)
+        
+        # Get vertex colors
+        if mesh.textures is not None and mesh.textures.shape[0] == mesh.vertices.shape[0]:
+            colors = mesh.textures.astype(np.float32)
+            if colors.max() > 1.0:
+                colors = colors / 255.0
+        else:
+            colors = np.full((len(mesh.vertices), 3), 0.8, dtype=np.float32)
+        
+        # Ensure colors have 3 channels
+        colors = colors.reshape(mesh.vertices.shape[0], -1)
+        if colors.shape[1] < 3:
+            colors = np.repeat(colors[:, :1], 3, axis=1)
+        elif colors.shape[1] > 3:
+            colors = colors[:, :3]
+        
+        rendered_paths: List[str] = []
+        
+        print(f"Rendering {self.total_views} views using OpenCV renderer (MoGe coordinates)...")
+        print(f"  ({self.num_elevations} elevations × {self.num_azimuths} azimuths × {self.num_rolls} rolls)")
+        
+        view_count = 0
+        output_dir = Path(output_dir)
+        output_dir.mkdir(exist_ok=True, parents=True)
+        
+        for elevation in self.elevations:
+            for azimuth in self.azimuths:
+                for roll in self.rolls:
+                    filename = f"render_elev_{elevation}_azim_{azimuth}_roll_{roll}.png"
+                    output_path = output_dir / filename
+                    
+                    try:
+                        # Render view using OpenCV renderer
+                        image = self._opencv_renderer.render_view(
+                            vertices_norm, mesh.faces, colors,
+                            elevation, azimuth, roll
+                        )
+                        cv2.imwrite(str(output_path), image)
+                        rendered_paths.append(str(output_path))
+                        view_count += 1
+                        print(f"  Rendered view {view_count}/{self.total_views}", end='\r')
+                    except Exception as e:
+                        print(f"\n  Failed to render view elev={elevation}, azim={azimuth}, roll={roll}: {e}")
+        
+        print()  # New line after progress
+        print(f"Rendered {len(rendered_paths)} views successfully")
+        return rendered_paths
+        
+    def _render_all_views_pytorch3d(self, mesh: Mesh3D, output_dir: Path) -> List[str]:
+        """
+        Render all viewpoints of the mesh using PyTorch3D (legacy, for backward compatibility).
+        
+        Args:
+            mesh: 3D mesh to render
+            output_dir: Directory to save rendered images
+            
+        Returns:
+            List of rendered image paths
+        """
+        if not self._pytorch3d_available:
+            print("PyTorch3D renderer not available; falling back to OpenCV renderer")
+            return self._render_all_views_opencv(mesh, output_dir)
+
+        try:
+            mesh_p3d = self._mesh3d_to_pytorch3d(mesh)
+        except Exception as exc:
+            print(f"Failed to convert mesh for PyTorch3D rendering: {exc}")
             return []
 
-        print("Setting up Blender scene for rendering...")
-        if not self.setup_blender_scene():
-            print("Blender scene setup failed; skipping render-all-views")
-            return []
-        
-        print("Importing mesh to Blender...")
-        self.import_mesh_to_blender(mesh)
-        
-        rendered_paths = []
+        rendered_paths: List[str] = []
         
         print(f"Rendering {self.total_views} views ({self.num_elevations} elevations × {self.num_azimuths} azimuths × {self.num_rolls} rolls)...")
         
         view_count = 0
-        for i, elevation in enumerate(self.elevations):
-            for j, azimuth in enumerate(self.azimuths):
-                for k, roll in enumerate(self.rolls):
-                    # Create filename
+        output_dir = Path(output_dir)
+        for elevation in self.elevations:
+            for azimuth in self.azimuths:
+                for roll in self.rolls:
+                    # Keep naming/layout stable for downstream matching.
                     filename = f"render_elev_{elevation}_azim_{azimuth}_roll_{roll}.png"
                     output_path = output_dir / filename
                     
                     # Render view
-                    success = self.render_single_view(elevation, azimuth, roll, str(output_path))
+                    success = self._render_single_view(mesh_p3d, elevation, azimuth, roll, str(output_path))
                     
                     if success:
                         rendered_paths.append(str(output_path))
@@ -478,6 +497,35 @@ class RenderCompareModule:
         
         print()  # New line after progress
         return rendered_paths
+
+    def _render_all_views_blender(self, mesh: Mesh3D, output_dir: Path) -> List[str]:
+        # Blender backend is intentionally not supported on this server environment.
+        if not _try_import_blender():
+            raise RuntimeError(
+                "Blender renderer requested but Blender (bpy) is unavailable. "
+                "Use renderer='opencv' instead."
+            )
+        raise RuntimeError(
+            "Blender renderer backend is deprecated/unsupported in this pipeline. "
+            "Use renderer='opencv'."
+        )
+
+    def render_all_views(self, mesh: Mesh3D, output_dir: Path, renderer: str = "opencv") -> List[str]:
+        """Render all viewpoints of the mesh.
+
+        Args:
+            mesh: 3D mesh to render
+            output_dir: Directory to save rendered images
+            renderer: 'opencv' (default, MoGe-compatible), 'pytorch3d' (legacy), or 'blender' (deprecated)
+        """
+        renderer = (renderer or "opencv").lower()
+        if renderer == "opencv":
+            return self._render_all_views_opencv(mesh, output_dir)
+        if renderer == "pytorch3d":
+            return self._render_all_views_pytorch3d(mesh, output_dir)
+        if renderer == "blender":
+            return self._render_all_views_blender(mesh, output_dir)
+        raise ValueError(f"Unknown renderer: {renderer}. Choose 'opencv', 'pytorch3d', or 'blender'.")
     
     def create_comparison_grid(self, rendered_paths: List[str], 
                               output_path: str) -> np.ndarray:
@@ -528,8 +576,10 @@ class RenderCompareModule:
         # Place images in grid with annotations
         for idx in range(len(images)):
             # Calculate grid position from linear index
-            row = idx // num_cols
-            col = idx % num_cols
+            elev_idx, azim_idx, roll_idx = self._view_indices_from_linear(idx)
+
+            row = elev_idx * self.num_rolls + roll_idx   # rows = elevations * rolls
+            col = azim_idx                               # cols = azimuths
             
             if row < num_rows and col < num_cols:
                 y_start = row * self.image_size
@@ -681,22 +731,20 @@ class RenderCompareModule:
         # Use cosine-based similarity: 1 when diff=0, 0 when diff=max_diff
         return np.cos(np.pi * diff / (2 * max_diff))
     
-    def query_best_orientation_orient_anything(self, rendered_paths: List[str],
-                                               cropped_object: np.ndarray) -> int:
+    def predict_orientation_orient_anything(self, cropped_object: np.ndarray) -> Tuple[float, float, float, float]:
         """
-        Use Orient-Anything to find the best matching orientation (with batch inference)
+        Use Orient-Anything to directly predict orientation angles.
         
         Args:
-            rendered_paths: List of paths to rendered views
             cropped_object: Cropped image of the object from original scene (RGB)
             
         Returns:
-            Index of best matching view
+            Tuple of (elevation, azimuth, roll, confidence) - all angles in degrees
         """
         if self.orient_anything_model is None:
             raise RuntimeError("Orient-Anything model not initialized")
         
-        print("Predicting orientation using Orient-Anything (batch mode)...")
+        print("Predicting orientation using Orient-Anything (direct mode)...")
         
         # Convert numpy array to PIL Image
         from PIL import Image
@@ -710,78 +758,135 @@ class RenderCompareModule:
         pred_roll = pred_angles['roll']  # -180 to 180
         confidence = pred_angles['confidence']
         
-        print(f"Target orientation: azimuth={pred_azimuth:.1f}°, elevation={pred_elevation:.1f}°, roll={pred_roll:.1f}° (confidence={confidence:.3f})")
+        print(f"Orient-Anything prediction: azimuth={pred_azimuth:.1f}°, elevation={pred_elevation:.1f}°, roll={pred_roll:.1f}° (confidence={confidence:.3f})")
+        
+        return pred_elevation, pred_azimuth, pred_roll, confidence
+
+    def predict_orientation_orient_anything_v2(self, cropped_object: np.ndarray) -> Tuple[float, float, float, float]:
+        """
+        Use Orient-Anything V2 (VGGT-based) to directly predict orientation angles.
+        
+        Args:
+            cropped_object: Cropped image of the object from original scene (RGB)
+            
+        Returns:
+            Tuple of (elevation, azimuth, roll, confidence) - all angles in degrees
+        """
+        if self.orient_anything_v2_model is None:
+            raise RuntimeError("Orient-Anything V2 model not initialized")
+        
+        print("Predicting orientation using Orient-Anything V2 (direct mode)...")
+        
+        # Convert numpy array to PIL Image
+        from PIL import Image
+        pil_image = Image.fromarray(cropped_object.astype(np.uint8))
+        
+        # Predict orientation from cropped object
+        pred_angles = self.orient_anything_v2_model.predict_orientation(pil_image)
+        
+        pred_azimuth = pred_angles['azimuth']  # 0-360
+        pred_elevation = pred_angles['elevation']  # -90 to 90
+        pred_roll = pred_angles['roll']  # -180 to 180
+        confidence = pred_angles['confidence']  # alpha: 0, 1, 2, or 4
+        
+        print(f"Orient-Anything V2 prediction: azimuth={pred_azimuth:.1f}°, elevation={pred_elevation:.1f}°, roll={pred_roll:.1f}° (alpha={confidence})")
+        
+        return pred_elevation, pred_azimuth, pred_roll, confidence
+
+    def get_rotation_from_angles_oa2(self, azimuth: float, elevation: float, roll: float) -> np.ndarray:
+        """
+        Get rotation matrix from Orient-Anything V2 angles.
+        
+        Uses the SAME formula as OA2's angles_to_matrix:
+            R = Rz(roll) @ Rx(elevation - π/2) @ Rz(-azimuth)
+        
+        This is based on:
+        https://github.com/xingyizhou/StarMap/blob/26223a6c766eab3c22cddae87c375150f84f804d/tools/EvalCls.py#L20
+        
+        Args:
+            azimuth: Azimuth angle in degrees (0-360)
+            elevation: Elevation/polar angle in degrees (-90 to 90)
+            roll: Roll/in-plane rotation angle in degrees (-180 to 180)
+            
+        Returns:
+            3x3 rotation matrix
+        """
+        # Convert to radians
+        azi = np.deg2rad(azimuth)
+        ele = np.deg2rad(elevation)
+        rol = np.deg2rad(roll)
+        
+        # OA2's angles_to_matrix formula: R = Rz(rol) @ Rx(ele - π/2) @ Rz(-azi)
+        # Expanded form (same as utils/utils.py):
+        cos_azi, sin_azi = np.cos(azi), np.sin(azi)
+        cos_ele, sin_ele = np.cos(ele), np.sin(ele)
+        cos_rol, sin_rol = np.cos(rol), np.sin(rol)
+        
+        element1 = cos_rol * cos_azi - sin_rol * cos_ele * sin_azi
+        element2 = sin_rol * cos_azi + cos_rol * cos_ele * sin_azi
+        element3 = sin_ele * sin_azi
+        element4 = -cos_rol * sin_azi - sin_rol * cos_ele * cos_azi
+        element5 = -sin_rol * sin_azi + cos_rol * cos_ele * cos_azi
+        element6 = sin_ele * cos_azi
+        element7 = sin_rol * sin_ele
+        element8 = -cos_rol * sin_ele
+        element9 = cos_ele
+        
+        # Build rotation matrix - OA2 uses row-major order
+        # torch.cat((element1, element2, element3, element4, element5, element6, element7, element8, element9), dim=1)
+        # reshaped to 3x3 row-major: [[e1,e2,e3], [e4,e5,e6], [e7,e8,e9]]
+        R = np.array([
+            [element1, element2, element3],
+            [element4, element5, element6],
+            [element7, element8, element9]
+        ], dtype=np.float32)
+        
+        return R
+
+    def query_best_orientation_orient_anything(self, rendered_paths: List[str],
+                                               cropped_object: np.ndarray) -> int:
+        """
+        Use Orient-Anything to find the best matching orientation (legacy grid-matching mode)
+        
+        NOTE: This method is kept for backward compatibility. For better accuracy,
+        use predict_orientation_orient_anything() + get_rotation_from_angles() instead.
+        
+        Args:
+            rendered_paths: List of paths to rendered views
+            cropped_object: Cropped image of the object from original scene (RGB)
+            
+        Returns:
+            Index of best matching view
+        """
+        pred_elevation, pred_azimuth, pred_roll, confidence = self.predict_orientation_orient_anything(cropped_object)
         
         # Normalize predicted roll to 0-360 range to match our rendering convention
         pred_roll_normalized = (pred_roll + 360) % 360
         
-        # Load all rendered images for batch processing
-        print(f"Loading {len(rendered_paths)} rendered views...")
-        rendered_images = []
-        valid_indices = []
-        
-        for idx, path in enumerate(rendered_paths):
-            if os.path.exists(path):
-                img = load_image(path)
-                if img is not None:
-                    pil_img = Image.fromarray(img.astype(np.uint8))
-                    rendered_images.append(pil_img)
-                    valid_indices.append(idx)
-        
-        if not rendered_images:
-            print("Warning: No valid rendered images found")
-            return 0
-        
-        print(f"Batch predicting orientations for {len(rendered_images)} views...")
-        # Batch predict orientations for all rendered views
-        rendered_predictions = self.orient_anything_model.predict_orientation_batch(rendered_images)
-        
-        # Compute similarities for all views efficiently
-        print("Computing angle-based similarities...")
-        similarities = np.zeros(len(rendered_paths))
-        
-        for i, pred in enumerate(rendered_predictions):
-            idx = valid_indices[i]
-            
-            rendered_azimuth = pred['azimuth']
-            rendered_elevation = pred['elevation']
-            rendered_roll = (pred['roll'] + 360) % 360  # Normalize to 0-360
-            
-            # Compute angular differences
-            azim_diff = self._compute_angle_difference(pred_azimuth, rendered_azimuth, period=360.0)
-            elev_diff = self._compute_angle_difference(pred_elevation, rendered_elevation, period=180.0)
+        print("Comparing predicted orientation against rendered view grid...")
+        similarities = np.zeros(self.total_views)
+
+        for idx in range(self.total_views):
+            elevation, azimuth, roll = self._view_angles_from_index(idx)
+            rendered_roll = (roll + 360) % 360
+
+            azim_diff = self._compute_angle_difference(pred_azimuth, azimuth, period=360.0)
+            elev_diff = self._compute_angle_difference(pred_elevation, elevation, period=180.0)
             roll_diff = self._compute_angle_difference(pred_roll_normalized, rendered_roll, period=360.0)
-            
-            # Convert to similarities (0-1 range)
+
             azim_sim = self._compute_angle_similarity(azim_diff, max_diff=180.0)
             elev_sim = self._compute_angle_similarity(elev_diff, max_diff=90.0)
             roll_sim = self._compute_angle_similarity(roll_diff, max_diff=180.0)
-            
-            # Multiply similarities together (geometric mean approach)
-            combined_similarity = azim_sim * elev_sim * roll_sim
-            
-            similarities[idx] = combined_similarity
-        
-        # Find best match
+
+            similarities[idx] = azim_sim * elev_sim * roll_sim
+
         best_idx = int(np.argmax(similarities))
         best_similarity = similarities[best_idx]
-        
-        # Calculate the view angles for logging
-        views_per_elevation = self.num_azimuths * self.num_rolls
-        elev_idx = best_idx // views_per_elevation
-        remainder = best_idx % views_per_elevation
-        azim_idx = remainder // self.num_rolls
-        roll_idx = remainder % self.num_rolls
-        
+        elevation, azimuth, roll = self._view_angles_from_index(best_idx)
+
         print(f"Best match: view {best_idx} with similarity {best_similarity:.4f}")
-        print(f"  View angles: azimuth={self.azimuths[azim_idx]:.1f}°, elevation={self.elevations[elev_idx]:.1f}°, roll={self.rolls[roll_idx]:.1f}°")
-        
-        # Show predicted angles for best matching view
-        best_view_local_idx = valid_indices.index(best_idx) if best_idx in valid_indices else -1
-        if best_view_local_idx >= 0:
-            best_pred = rendered_predictions[best_view_local_idx]
-            print(f"  Predicted angles for best view: azimuth={best_pred['azimuth']:.1f}°, elevation={best_pred['elevation']:.1f}°, roll={best_pred['roll']:.1f}°")
-        
+        print(f"  View angles: azimuth={azimuth:.1f}°, elevation={elevation:.1f}°, roll={roll:.1f}°")
+
         return best_idx
     
     def query_best_orientation(self, grid_image: np.ndarray, 
@@ -879,85 +984,123 @@ Return only the number of the best matching view.
             print(f"Error querying Qwen-VL for orientation: {e}")
             return 0
     
+    def get_rotation_from_angles(self, elevation: float, azimuth: float, roll: float) -> np.ndarray:
+        """
+        Get rotation matrix from continuous angles.
+
+        Returns the object-to-camera rotation matrix in MoGe/OpenCV coordinate system:
+            +X: right, +Y: down, +Z: forward (camera looks along +Z)
+
+        The rotation R transforms object coordinates to camera coordinates:
+            X_camera = R @ X_object
+
+        This method uses the SAME logic as OpenCVMeshRenderer.create_camera_from_angles()
+        to ensure consistency between rendering and pose estimation.
+
+        Args:
+            elevation: Elevation angle in degrees
+            azimuth: Azimuth angle in degrees
+            roll: Roll angle in degrees
+
+        Returns:
+            3x3 rotation matrix in MoGe/OpenCV coordinate system
+        """
+        from scipy.spatial.transform import Rotation
+
+        camera_distance = 2.4  # Same as OpenCVMeshRenderer
+        
+        # Convert to radians
+        elev_rad = np.deg2rad(elevation)
+        azim_rad = np.deg2rad(azimuth)
+        roll_rad = np.deg2rad(roll)
+        
+        # Camera position on a sphere around the origin
+        # In OpenCV coords: +Y is down, so we negate elevation effect on Y
+        x = camera_distance * np.cos(elev_rad) * np.sin(azim_rad)
+        y = -camera_distance * np.sin(elev_rad)  # Negative because +Y is down
+        z = -camera_distance * np.cos(elev_rad) * np.cos(azim_rad)  # Negative to be behind origin
+        
+        camera_pos = np.array([x, y, z])
+        target = np.array([0.0, 0.0, 0.0])
+        
+        # Forward direction (camera looks along +Z in camera space)
+        forward = target - camera_pos
+        forward = forward / (np.linalg.norm(forward) + 1e-8)
+        
+        # Up direction (in world space, -Y as up since +Y is down in OpenCV)
+        world_up = np.array([0.0, -1.0, 0.0])
+        
+        # Right direction
+        right = np.cross(forward, world_up)
+        if np.linalg.norm(right) < 1e-6:
+            # Camera looking straight up or down, use different world_up
+            world_up = np.array([0.0, 0.0, 1.0])
+            right = np.cross(forward, world_up)
+        right = right / (np.linalg.norm(right) + 1e-8)
+        
+        # Recompute up to be orthogonal
+        up = np.cross(right, forward)
+        up = up / (np.linalg.norm(up) + 1e-8)
+        
+        # Build rotation matrix (world to camera)
+        # Camera axes in world coordinates: right, -up (since +Y is down), forward
+        R_world_to_cam = np.stack([right, -up, forward], axis=0)
+        
+        # Apply roll rotation around the forward (Z) axis
+        if abs(roll) > 1e-6:
+            roll_rot = Rotation.from_euler('z', roll_rad).as_matrix()
+            R_world_to_cam = roll_rot @ R_world_to_cam
+        
+        return R_world_to_cam.astype(np.float32)
+
     def get_rotation_from_index(self, index: int) -> np.ndarray:
         """
-        Get rotation matrix from view index
-        
+        Get rotation matrix from view index.
+
+        Returns the object-to-camera rotation matrix in MoGe/OpenCV coordinate system:
+            +X: right, +Y: down, +Z: forward (camera looks along +Z)
+
         Args:
-            index: View index (0 to total_views-1)
-            
+            index: Linear view index
+
         Returns:
-            3x3 rotation matrix for Y-up coordinate system
+            3x3 rotation matrix in MoGe/OpenCV coordinate system
         """
         if not (0 <= index < self.total_views):
             print(f"Warning: Invalid index {index}, using 0")
             index = 0
-        
-        # Calculate 3D indices from linear index
-        # Index order: elevation -> azimuth -> roll
+
         views_per_elevation = self.num_azimuths * self.num_rolls
-        
         elev_idx = index // views_per_elevation
         remainder = index % views_per_elevation
         azim_idx = remainder // self.num_rolls
         roll_idx = remainder % self.num_rolls
-        
-        elevation = self.elevations[elev_idx]
-        azimuth = self.azimuths[azim_idx]
-        roll = self.rolls[roll_idx]
-        
+
+        elevation = float(self.elevations[elev_idx])
+        azimuth   = float(self.azimuths[azim_idx])
+        roll      = float(self.rolls[roll_idx])
+
         print(f"Selected view {index}: elevation={elevation}°, azimuth={azimuth}°, roll={roll}°")
-        
-        # Create rotation matrix in Blender's Z-up coordinate system
-        # This represents the camera's view, so we need to invert for object rotation
-        from scipy.spatial.transform import Rotation
-        
-        # Camera rotation in Blender (Z-up):
-        # 1. Azimuth rotates around Z-axis
-        # 2. Elevation tilts the camera up/down
-        # 3. Roll rotates around viewing axis
-        
-        # For object rotation to match camera view, we invert the camera rotation
-        rot_azim = Rotation.from_euler('z', -azimuth, degrees=True)
-        rot_elev = Rotation.from_euler('x', elevation, degrees=True)  
-        rot_roll = Rotation.from_euler('z', -roll, degrees=True)
-        
-        # Combine rotations (in reverse order for object)
-        combined_rotation_zup = rot_roll * rot_elev * rot_azim
-        
-        # Convert from Blender's Z-up to Y-up coordinate system
-        # Z-up to Y-up conversion: swap Y and Z, then negate new Z
-        # Rotation matrix for Z-up to Y-up: [[1,0,0], [0,0,1], [0,-1,0]]
-        zup_to_yup = np.array([
-            [1, 0, 0],
-            [0, 0, 1],
-            [0, -1, 0]
-        ])
-        
-        # Apply coordinate system conversion
-        rotation_zup = combined_rotation_zup.as_matrix()
-        rotation_yup = zup_to_yup @ rotation_zup @ zup_to_yup.T
-        
-        return rotation_yup
+
+        return self.get_rotation_from_angles(elevation, azimuth, roll)
+
 
     def _create_matted_image(self, cropped_image: np.ndarray, cropped_mask: np.ndarray) -> np.ndarray:
          # Create matted image (cropped image with alpha channel for transparency)
-        if cropped_mask is not None:
-            # Apply mask to create transparency
-            mask_3d = cropped_mask[..., np.newaxis] / 255.0
-            matted_image = cropped_image * mask_3d
-            
-            # Convert to RGBA
-            alpha_channel = cropped_mask[..., np.newaxis]
-            matted_rgba = np.concatenate([matted_image.astype(np.uint8), alpha_channel], axis=2)
-        else:
-            # Use original cropped image if no mask available
-            matted_rgba = cropped_image
-        return matted_rgba
+        if cropped_mask is None:
+            return cropped_image  # (H,W,3)
+
+        mask = (cropped_mask.astype(np.float32) / 255.0)[..., None]  # (H,W,1)
+        bg = np.ones_like(cropped_image, dtype=np.float32) * 255.0   # white background
+        fg = cropped_image.astype(np.float32)
+
+        comp = fg * mask + bg * (1.0 - mask)
+        return comp.astype(np.uint8)  # (H,W,3)
     
     def estimate_rotation_render_compare(self, mesh: Mesh3D, 
                                        detected_object: DetectedObject,
-                                       output_dir: Path) -> np.ndarray:
+                                       output_dir: Path,
+                                       debug: bool = False) -> np.ndarray:
         """
         Estimate object rotation using render-and-compare approach
         
@@ -965,43 +1108,158 @@ Return only the number of the best matching view.
             mesh: 3D mesh of the object
             detected_object: Detected object with cropped image
             output_dir: Directory to save intermediate results
+            debug: If True, print debug info about rotation matrices
             
         Returns:
-            3x3 rotation matrix
+            3x3 rotation matrix R such that X_cam = R @ X_obj
+            (column-vector convention, MoGe/OpenCV camera coords: +X right, +Y down, +Z forward)
         """
         if detected_object.cropped_image is None:
             print("Warning: No cropped image available for render-compare")
             return np.eye(3)
         
         print(f"Estimating rotation for object {detected_object.id} using render-and-compare ({self.backend} backend)...")
+        print(f"Using OpenCV renderer (MoGe-compatible coordinates)")
         
         # Create output directory for this object
         render_dir = output_dir / "render_and_compare" / f"obj_{detected_object.id}"
         render_dir.mkdir(exist_ok=True, parents=True)
         
         try:
-            # Render all views
-            rendered_paths = self.render_all_views(mesh, render_dir.absolute())
+            # Use matted image for better matching
+            matted_image = self._create_matted_image(detected_object.cropped_image, detected_object.cropped_mask)
+
+            # Save matted image for debugging
+            matted_image_path = render_dir / "matted_image.png"
+            cv2.imwrite(str(matted_image_path), cv2.cvtColor(matted_image, cv2.COLOR_RGB2BGR))
+            print(f"Saved matted image to: {matted_image_path}")
+            
+            # Orient-Anything: direct angle prediction, no rendering needed!
+            if self.backend == "orient_anything":
+                pred_elevation, pred_azimuth, pred_roll, confidence = self.predict_orientation_orient_anything(matted_image)
+                
+                # Directly build rotation matrix from predicted angles (no quantization)
+                rotation_matrix = self.get_rotation_from_angles(pred_elevation, pred_azimuth, pred_roll)
+                
+                # Apply B matrix correction
+                theta_z = np.deg2rad(180.0)
+                c_z, s_z = np.cos(theta_z), np.sin(theta_z)
+                B_z = np.array([
+                    [ c_z, -s_z, 0.0],
+                    [ s_z,  c_z, 0.0],
+                    [0.0, 0.0, 1.0]
+                ], dtype=np.float32)
+                rotation_matrix = (B_z @ rotation_matrix).astype(np.float32)
+
+
+                # y axis rotation matrix (rotate from OpenCV camera coords to MoGe world coords)
+                theta_y = np.deg2rad(180.0)
+                c_y, s_y = np.cos(theta_y), np.sin(theta_y)
+                B_y = np.array([
+                    [ c_y, 0.0,  s_y],
+                    [0.0, 1.0, 0.0],
+                    [-s_y, 0.0,  c_y]
+                ], dtype=np.float32)
+                rotation_matrix = (B_y @ rotation_matrix).astype(np.float32)
+                
+                # Save results
+                results = {
+                    "backend": self.backend,
+                    "mode": "direct_prediction",
+                    "elevation": pred_elevation,
+                    "azimuth": pred_azimuth,
+                    "roll": pred_roll,
+                    "confidence": confidence,
+                    "rotation_matrix": rotation_matrix.tolist(),
+                    "coordinate_system": "MoGe/OpenCV camera (X right, Y down, Z forward)"
+                }
+                
+                with open(render_dir / "render_compare_results.json", 'w') as f:
+                    import json
+                    json.dump(results, f, indent=2)
+                
+                print(f"Orient-Anything direct prediction: elevation={pred_elevation:.1f}°, azimuth={pred_azimuth:.1f}°, roll={pred_roll:.1f}°")
+                return rotation_matrix
+            
+            # Orient-Anything V2: direct angle prediction, no rendering needed!
+            if self.backend == "orient_anything_v2":
+                pred_elevation, pred_azimuth, pred_roll, confidence = self.predict_orientation_orient_anything_v2(matted_image)
+                
+                # Handle alpha (confidence) value:
+                # alpha=0: "单轴平面" - object has no clear front/back direction (e.g., symmetrical tree)
+                #          azimuth is meaningless, we should set it to 0 or ignore it
+                # alpha=1: "三轴" - object has clear orientation (e.g., car), azimuth is meaningful
+                # alpha=2/4: multi-directional symmetry
+                alpha = int(confidence)
+                
+                if alpha == 0:
+                    # Object has no meaningful azimuth (axially symmetric)
+                    # Set azimuth to 0 and only use elevation/roll
+                    print(f"Warning: alpha=0 (axially symmetric object), azimuth prediction is unreliable. Setting azimuth=0.")
+                    adjusted_azimuth = 0.0
+                else:
+                    # OA2's coordinate convention may have a 180° azimuth offset compared to our MoGe system
+                    # This is because OA2 defines azimuth=0 as front-facing, while our system may differ.
+                    # Add 180° to convert between conventions.
+                    adjusted_azimuth = (pred_azimuth) % 360.0
+                
+                # Use OA2's native rotation matrix formula
+                # R = Rz(roll) @ Rx(elevation - π/2) @ Rz(-azimuth)
+                rotation_matrix = self.get_rotation_from_angles_oa2(adjusted_azimuth, pred_elevation, pred_roll)
+
+                # rotate 90 degrees around Z axis to convert from OA2's camera coords to MoGe world coords
+                theta_z = np.deg2rad(-90.0)
+                c_z, s_z = np.cos(theta_z), np.sin(theta_z)
+                R_z = np.array([
+                    [ c_z, -s_z, 0.0],
+                    [ s_z,  c_z, 0.0],
+                    [0.0, 0.0, 1.0]
+                ], dtype=np.float32)
+                rotation_matrix = (R_z @ rotation_matrix).astype(np.float32)
+
+                # rotate 180 degrees around X axis to convert from OA2 camera coords to MoGe world coords
+                theta_x = np.deg2rad(180.0)
+                c_x, s_x = np.cos(theta_x), np.sin(theta_x)
+                R_x = np.array([
+                    [1.0, 0.0, 0.0],
+                    [0.0, c_x, -s_x],
+                    [0.0, s_x,  c_x]
+                ], dtype=np.float32)
+                rotation_matrix = (R_x @ rotation_matrix).astype(np.float32)
+                
+                # Save results
+                results = {
+                    "backend": self.backend,
+                    "mode": "direct_prediction",
+                    "alpha": alpha,
+                    "alpha_meaning": {0: "axially_symmetric", 1: "three_axis", 2: "two_direction", 4: "four_direction"}.get(alpha, "unknown"),
+                    "elevation": pred_elevation,
+                    "azimuth_raw": pred_azimuth,
+                    "azimuth_adjusted": adjusted_azimuth,
+                    "roll": pred_roll,
+                    "rotation_matrix": rotation_matrix.tolist(),
+                    "coordinate_system": "OA2 native (StarMap convention)"
+                }
+                
+                with open(render_dir / "render_compare_results.json", 'w') as f:
+                    import json
+                    json.dump(results, f, indent=2)
+                
+                print(f"Orient-Anything V2 prediction: elevation={pred_elevation:.1f}°, azimuth={pred_azimuth:.1f}° (adjusted={adjusted_azimuth:.1f}°), roll={pred_roll:.1f}° (alpha={alpha})")
+                return rotation_matrix
+            
+            # For CLIP/Qwen: render all views for comparison
+            rendered_paths = self.render_all_views(mesh, render_dir.absolute(), renderer="opencv")
             
             if not rendered_paths:
                 print("Warning: No views were rendered successfully")
                 return np.eye(3)
-            
-            # Use matted image for better matching
-            matted_image = self._create_matted_image(detected_object.cropped_image, detected_object.cropped_mask)
             
             # Query for best match using selected backend
             if self.backend == "clip":
                 best_index = self.query_best_orientation_clip(rendered_paths, matted_image)
                 
                 # Create comparison grid for visualization (optional for CLIP)
-                grid_path = render_dir / "comparison_grid.png"
-                grid_image = self.create_comparison_grid(rendered_paths, str(grid_path))
-            elif self.backend == "orient_anything":
-                # Orient-Anything directly predicts angles, no need for grid
-                best_index = self.query_best_orientation_orient_anything(rendered_paths, matted_image)
-                
-                # Create comparison grid for visualization
                 grid_path = render_dir / "comparison_grid.png"
                 grid_image = self.create_comparison_grid(rendered_paths, str(grid_path))
             else:  # qwen backend
@@ -1012,9 +1270,12 @@ Return only the number of the best matching view.
                 # Query Qwen-VL for best match
                 best_index = self.query_best_orientation(grid_image, matted_image)
             
-            # Get rotation matrix from selected index
+            # Get rotation matrix from selected index (with debug flag)
+            # no debug needed here
+            # rotation_matrix = self.get_rotation_from_index(best_index)
+            # edit here: rotate 90 degrees around Z axis to convert from OpenCV camera coords to MoGe world coords
             rotation_matrix = self.get_rotation_from_index(best_index)
-            
+                        
             # Calculate elevation, azimuth, roll from best index
             views_per_elevation = self.num_azimuths * self.num_rolls
             elev_idx = best_index // views_per_elevation
@@ -1025,13 +1286,14 @@ Return only the number of the best matching view.
             # Save results
             results = {
                 "backend": self.backend,
+                "renderer": "opencv",
                 "best_view_index": best_index,
                 "elevation": self.elevations[elev_idx],
                 "azimuth": self.azimuths[azim_idx],
                 "roll": self.rolls[roll_idx],
                 "rotation_matrix": rotation_matrix.tolist(),
                 "rendered_views": len(rendered_paths),
-                "coordinate_system": "Y-up"
+                "coordinate_system": "MoGe/OpenCV camera (X right, Y down, Z forward)"
             }
             
             with open(render_dir / "render_compare_results.json", 'w') as f:
@@ -1054,20 +1316,3 @@ Return only the number of the best matching view.
             traceback.print_exc()
             return np.eye(3)
     
-    def cleanup_blender_scene(self) -> None:
-        """Clean up Blender scene after rendering"""
-        try:
-            # Clear all objects
-            bpy.ops.object.select_all(action='SELECT')
-            bpy.ops.object.delete(use_global=False, confirm=False)
-            
-            # Clear materials
-            for material in bpy.data.materials:
-                bpy.data.materials.remove(material)
-            
-            # Clear meshes
-            for mesh in bpy.data.meshes:
-                bpy.data.meshes.remove(mesh)
-                
-        except Exception as e:
-            print(f"Warning: Error cleaning up Blender scene: {e}")

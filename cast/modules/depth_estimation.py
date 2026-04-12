@@ -100,6 +100,17 @@ class DepthEstimationModule:
         normal_map = output.get("normal")
         if normal_map is not None:
             normal_map = normal_map.cpu().numpy()
+
+        ##### debug: mask empty problem
+        mask_t = output.get("mask")
+        if mask_t is not None:
+            print("mask torch:", mask_t.dtype, mask_t.shape, mask_t.min().item(), mask_t.max().item())
+            mask_np = mask_t.detach().cpu().numpy()
+            print("mask numpy:", mask_np.dtype, mask_np.min(), mask_np.max())
+            uniq = np.unique(mask_np)
+            print("mask unique sample:", uniq[:10], " ... total uniq:", len(uniq))
+
+        ##### debug end
         
         mask = output.get("mask")
         if mask is not None:
@@ -123,37 +134,38 @@ class DepthEstimationModule:
     
     def opencv_to_opengl_coordinates(self, points: np.ndarray) -> np.ndarray:
         """
-        Convert point cloud from OpenCV coordinate frame to OpenGL coordinate frame
-        OpenCV: +X right, +Y down, +Z forward (into scene)
-        OpenGL: +X right, +Y up, +Z backward (out of scene)
+        Convert point cloud from OpenCV/MoGe coordinate frame to OpenGL coordinate frame.
+        
+        This is a wrapper around the canonical scene_to_opengl() function.
+        See cast.utils.transform for detailed documentation on coordinate frames.
+        
+        OpenCV/MoGe: +X right, +Y down, +Z forward (into scene)
+        OpenGL: +X right, +Y up, -Z forward (camera looks down -Z)
         
         Args:
-            points: Point cloud in OpenCV coordinates (N, 3)
+            points: Point cloud in OpenCV/MoGe coordinates (N, 3)
             
         Returns:
             Point cloud in OpenGL coordinates (N, 3)
         """
-        if len(points) == 0:
-            return points
-        
-        # Convert OpenCV to OpenGL: flip Y and Z axes
-        opengl_points = points.copy()
-        opengl_points[:, 1] = -opengl_points[:, 1]  # Flip Y axis
-        opengl_points[:, 2] = -opengl_points[:, 2]  # Flip Z axis
-        
-        return opengl_points
+        from ..utils.transform import scene_to_opengl
+        return scene_to_opengl(points)
 
     def create_point_cloud_o3d(self, depth_estimation: DepthEstimation,
-                              image: np.ndarray, use_opengl_coords: bool = True) -> o3d.geometry.PointCloud:
+                              image: np.ndarray, use_opengl_coords: bool = False) -> o3d.geometry.PointCloud:
         """
-        Create Open3D point cloud from depth estimation results
+        Create Open3D point cloud from depth estimation results.
+        
+        By default, returns points in MoGe/OpenCV coordinate frame:
+            +X: right, +Y: down, +Z: forward (into scene)
         
         Args:
             depth_estimation: Depth estimation results
             image: Original RGB image for coloring
+            use_opengl_coords: If True, convert to OpenGL frame (default False)
             
         Returns:
-            Open3D point cloud object
+            Open3D point cloud object in MoGe/OpenCV frame (or OpenGL if requested)
         """
         # Get point coordinates (H, W, 3) -> (N, 3)
         points_3d = depth_estimation.point_cloud
@@ -184,18 +196,34 @@ class DepthEstimationModule:
     
     def extract_object_point_cloud(self, depth_estimation: DepthEstimation,
                                   image: np.ndarray, object_mask: np.ndarray, 
-                                  use_opengl_coords: bool = True) -> np.ndarray:
+                                  use_opengl_coords: bool = False) -> np.ndarray:
         """
-        Extract point cloud for a specific object using its mask
+        Extract point cloud for a specific object using its mask.
+        
+        By default, returns points in MoGe/OpenCV coordinate frame:
+            +X: right, +Y: down, +Z: forward (into scene)
         
         Args:
             depth_estimation: Full scene depth estimation
             image: Original RGB image
             object_mask: Binary mask of the object
+            use_opengl_coords: If True, convert to OpenGL frame (default False)
             
         Returns:
-            Object point cloud as numpy array (N, 3)
+            Tuple of (object_points, object_normals) as numpy arrays (N, 3)
+            in MoGe/OpenCV frame (or OpenGL if requested)
         """
+
+        # debug only
+        pts = depth_estimation.point_cloud.reshape(-1, 3)
+        pts = pts[np.isfinite(pts).all(1)]
+        print("Raw points stats:")
+        print("  z min/max/mean:", pts[:,2].min(), pts[:,2].max(), pts[:,2].mean())
+        print("  z>0 ratio:", (pts[:,2] > 0).mean(), "  z<0 ratio:", (pts[:,2] < 0).mean())
+        print("  y min/max/mean:", pts[:,1].min(), pts[:,1].max(), pts[:,1].mean())
+        ##### debug end
+
+
         # Get point coordinates
         points_3d = depth_estimation.point_cloud
         normals_3d = depth_estimation.normal_map
@@ -220,11 +248,168 @@ class DepthEstimationModule:
         
         return object_points, object_normals
     
+    def visualize_inverse_projection(self, image: np.ndarray, object_mask: np.ndarray,
+                                     object_points: np.ndarray, object_colors: Optional[np.ndarray] = None,
+                                     output_path: Optional[Path] = None,
+                                     object_id: Optional[int] = None,
+                                     show_interactive: bool = False) -> None:
+        """
+        Visualize the inverse projection result (2D mask -> 3D point cloud)
+        
+        Args:
+            image: Original RGB image
+            object_mask: Binary mask of the object
+            object_points: Extracted 3D point cloud (N, 3)
+            object_colors: Optional RGB colors for points (N, 3), normalized to [0, 1]
+            output_path: Path to save visualization images
+            object_id: Optional object ID for labeling
+            show_interactive: Whether to show interactive Open3D visualization
+        """
+        import matplotlib.pyplot as plt
+        from mpl_toolkits.mplot3d import Axes3D
+        
+        obj_label = f"Object {object_id}" if object_id is not None else "Object"
+        
+        # Create figure with multiple views
+        fig = plt.figure(figsize=(16, 12))
+        
+        # 1. Original image with mask overlay
+        ax1 = fig.add_subplot(2, 3, 1)
+        ax1.imshow(image)
+        if object_mask.dtype != bool:
+            mask_bool = object_mask > 127
+        else:
+            mask_bool = object_mask
+        mask_overlay = np.zeros((*image.shape[:2], 4))
+        mask_overlay[mask_bool] = [1, 0, 0, 0.4]  # Red overlay
+        ax1.imshow(mask_overlay)
+        ax1.set_title(f"{obj_label}: Input Image + Mask")
+        ax1.axis('off')
+        
+        # 2. Mask only
+        ax2 = fig.add_subplot(2, 3, 2)
+        ax2.imshow(mask_bool, cmap='gray')
+        ax2.set_title(f"{obj_label}: Segmentation Mask\n({np.sum(mask_bool)} pixels)")
+        ax2.axis('off')
+        
+        # 3. 3D Point Cloud - Front view (XY plane)
+        ax3 = fig.add_subplot(2, 3, 3, projection='3d')
+        if object_colors is not None and len(object_colors) == len(object_points):
+            colors = object_colors
+        else:
+            colors = 'blue'
+        # Subsample for visualization if too many points
+        max_vis_points = 5000
+        if len(object_points) > max_vis_points:
+            indices = np.random.choice(len(object_points), max_vis_points, replace=False)
+            vis_points = object_points[indices]
+            vis_colors = colors[indices] if isinstance(colors, np.ndarray) else colors
+        else:
+            vis_points = object_points
+            vis_colors = colors
+        ax3.scatter(vis_points[:, 0], vis_points[:, 1], vis_points[:, 2], 
+                   c=vis_colors, s=1, alpha=0.6)
+        ax3.set_xlabel('X')
+        ax3.set_ylabel('Y')
+        ax3.set_zlabel('Z')
+        ax3.set_title(f"{obj_label}: 3D Point Cloud (Front)\n({len(object_points)} points)")
+        ax3.view_init(elev=0, azim=0)
+        
+        # 4. 3D Point Cloud - Top view (XZ plane)
+        ax4 = fig.add_subplot(2, 3, 4, projection='3d')
+        ax4.scatter(vis_points[:, 0], vis_points[:, 1], vis_points[:, 2], 
+                   c=vis_colors, s=1, alpha=0.6)
+        ax4.set_xlabel('X')
+        ax4.set_ylabel('Y')
+        ax4.set_zlabel('Z')
+        ax4.set_title(f"{obj_label}: 3D Point Cloud (Top)")
+        ax4.view_init(elev=90, azim=0)
+        
+        # 5. 3D Point Cloud - Side view (YZ plane)
+        ax5 = fig.add_subplot(2, 3, 5, projection='3d')
+        ax5.scatter(vis_points[:, 0], vis_points[:, 1], vis_points[:, 2], 
+                   c=vis_colors, s=1, alpha=0.6)
+        ax5.set_xlabel('X')
+        ax5.set_ylabel('Y')
+        ax5.set_zlabel('Z')
+        ax5.set_title(f"{obj_label}: 3D Point Cloud (Side)")
+        ax5.view_init(elev=0, azim=90)
+        
+        # 6. Statistics panel
+        ax6 = fig.add_subplot(2, 3, 6)
+        ax6.axis('off')
+        stats_text = f"""
+        Inverse Projection Statistics
+        ==============================
+        
+        Input:
+          - Image size: {image.shape[1]} x {image.shape[0]}
+          - Mask pixels: {np.sum(mask_bool):,}
+        
+        Output (3D Point Cloud):
+          - Total points: {len(object_points):,}
+          - X range: [{object_points[:, 0].min():.3f}, {object_points[:, 0].max():.3f}]
+          - Y range: [{object_points[:, 1].min():.3f}, {object_points[:, 1].max():.3f}]
+          - Z range: [{object_points[:, 2].min():.3f}, {object_points[:, 2].max():.3f}]
+          - Centroid: ({object_points.mean(axis=0)[0]:.3f}, 
+                       {object_points.mean(axis=0)[1]:.3f}, 
+                       {object_points.mean(axis=0)[2]:.3f})
+        
+        Coordinate System: MoGe/OpenCV
+          - +X: right, +Y: down, +Z: forward
+        """
+        ax6.text(0.1, 0.9, stats_text, transform=ax6.transAxes, fontsize=10,
+                verticalalignment='top', fontfamily='monospace',
+                bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
+        
+        plt.tight_layout()
+        
+        # Save figure
+        if output_path is not None:
+            output_path = Path(output_path)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            plt.savefig(output_path, dpi=150, bbox_inches='tight')
+            print(f"Saved inverse projection visualization to: {output_path}")
+        
+        plt.close()
+        
+        # Save point cloud as PLY file
+        if output_path is not None:
+            ply_path = output_path.with_suffix('.ply')
+            pcd = o3d.geometry.PointCloud()
+            pcd.points = o3d.utility.Vector3dVector(object_points)
+            if object_colors is not None and len(object_colors) == len(object_points):
+                pcd.colors = o3d.utility.Vector3dVector(object_colors)
+            o3d.io.write_point_cloud(str(ply_path), pcd)
+            print(f"Saved inverse projection point cloud to: {ply_path}")
+        
+        # Interactive visualization with Open3D
+        if show_interactive:
+            pcd = o3d.geometry.PointCloud()
+            pcd.points = o3d.utility.Vector3dVector(object_points)
+            if object_colors is not None and len(object_colors) == len(object_points):
+                pcd.colors = o3d.utility.Vector3dVector(object_colors)
+            else:
+                pcd.paint_uniform_color([0.0, 0.5, 1.0])  # Blue color
+            
+            # Add coordinate frame for reference
+            coord_frame = o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.1)
+            
+            print(f"Showing interactive 3D visualization for {obj_label}...")
+            o3d.visualization.draw_geometries([pcd, coord_frame], 
+                                              window_name=f"Inverse Projection - {obj_label}",
+                                              width=1024, height=768)
+
     def extract_instance_point_clouds(self, depth_estimation: DepthEstimation,
                                      image: np.ndarray, 
-                                     detected_objects: List) -> Dict[int, Dict[str, Any]]:
+                                     detected_objects: List,
+                                     save_visualizations: bool = False,
+                                     output_dir: Optional[Path] = None) -> Dict[int, Dict[str, Any]]:
         """
-        Extract individual point clouds for each detected object
+        Extract individual point clouds for each detected object.
+        
+        Returns point clouds in MoGe/OpenCV coordinate frame:
+            +X: right, +Y: down, +Z: forward (into scene)
         
         Args:
             depth_estimation: Full scene depth estimation
@@ -232,7 +417,7 @@ class DepthEstimationModule:
             detected_objects: List of detected objects with masks
             
         Returns:
-            Dictionary mapping object IDs to their point cloud data
+            Dictionary mapping object IDs to their point cloud data (in MoGe/OpenCV frame)
         """
         instance_point_clouds = {}
         
@@ -241,8 +426,8 @@ class DepthEstimationModule:
                 print(f"Warning: No mask for object {obj.id}, skipping point cloud extraction")
                 continue
             
-            # Extract object point cloud (with OpenGL coordinates)
-            object_points, object_normals = self.extract_object_point_cloud(depth_estimation, image, obj.mask, use_opengl_coords=True)
+            # Extract object point cloud (in MoGe/OpenCV coordinates)
+            object_points, object_normals = self.extract_object_point_cloud(depth_estimation, image, obj.mask, use_opengl_coords=False)
             
             if len(object_points) == 0:
                 print(f"Warning: No valid points for object {obj.id}")
@@ -273,6 +458,21 @@ class DepthEstimationModule:
             }
             
             print(f"Extracted {len(object_points)} points for object {obj.id}: {obj.description}")
+            
+            # Save visualization if requested
+            if save_visualizations and output_dir is not None:
+                vis_dir = Path(output_dir) / "inverse_projection_visualizations"
+                vis_dir.mkdir(parents=True, exist_ok=True)
+                vis_path = vis_dir / f"inverse_projection_object_{obj.id}.png"
+                self.visualize_inverse_projection(
+                    image=image,
+                    object_mask=obj.mask,
+                    object_points=object_points,
+                    object_colors=object_colors,
+                    output_path=vis_path,
+                    object_id=obj.id,
+                    show_interactive=False
+                )
         
         return instance_point_clouds
     
@@ -406,9 +606,11 @@ class DepthEstimationModule:
         if detected_objects:
             print("Extracting and saving instance point clouds...")
             
-            # Extract instance point clouds
+            # Extract instance point clouds with visualizations
             instance_point_clouds = self.extract_instance_point_clouds(
-                depth_estimation, image, detected_objects
+                depth_estimation, image, detected_objects,
+                save_visualizations=True,
+                output_dir=depth_dir
             )
             
             if instance_point_clouds:

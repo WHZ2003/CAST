@@ -9,6 +9,8 @@ import time
 import json
 import pickle
 
+from sympy import Add
+
 from ..modules.detection_segmentation import DetectionSegmentationModule
 from ..modules.detection_filtering import DetectionFilteringModule
 from ..modules.image_generation import ImageGenerationModule
@@ -42,6 +44,8 @@ class CASTPipeline:
                  pose_estimation_backend: Literal["icp", "pytorch"] = "icp",
                  enable_render_and_compare: bool = False,
                  render_compare_backend: str = "clip",
+
+                 # edit to true here
                  enable_scene_graph_opt: bool = False, 
                  debug: bool = False):
         """
@@ -55,7 +59,7 @@ class CASTPipeline:
             max_generation_retries: Maximum number of generation attempts with quality assessment (default: 3)
             pose_estimation_backend: Backend for pose estimation ("icp" or "pytorch")
             enable_render_and_compare: Whether to enable render-and-compare for pose estimation
-            render_compare_backend: Backend for render-and-compare ("qwen", "clip", or "orient_anything")
+            render_compare_backend: Backend for render-and-compare ("qwen", "clip", "orient_anything", or "orient_anything_v2")
             enable_scene_graph_opt: Whether to enable scene graph optimization
             debug: Whether to enable debug mode
         """
@@ -395,6 +399,7 @@ class CASTPipeline:
             )
             if objects_3d is not None and save_intermediates:
                 self._save_stage_result('pose', objects_3d, run_output_dir)
+                ### Debug: Save pose estimation visuals
         
         # Step 5: Scene Graph Extraction and Optimization
         print("\n" + "="*60)
@@ -466,20 +471,20 @@ class CASTPipeline:
             scene = trimesh.Scene()
             
             # Add scene point cloud if available
-            # if reconstruction.depth_estimation.point_cloud is not None:
-            #     # Convert point cloud to trimesh format
-            #     points = reconstruction.depth_estimation.point_cloud
-            #     if len(points.shape) == 3:  # If it's an image-shaped array
-            #         points = points.reshape(-1, 3)
+            if reconstruction.depth_estimation.point_cloud is not None:
+                # Convert point cloud to trimesh format
+                points = reconstruction.depth_estimation.point_cloud
+                if len(points.shape) == 3:  # If it's an image-shaped array
+                    points = points.reshape(-1, 3)
                 
-            #     # Remove invalid points
-            #     valid_mask = ~np.any(np.isnan(points) | (points == 0), axis=1)
-            #     valid_points = points[valid_mask]
+                # Remove invalid points
+                valid_mask = ~np.any(np.isnan(points) | (points == 0), axis=1)
+                valid_points = points[valid_mask]
                 
-            #     if len(valid_points) > 0:
-            #         # Create point cloud mesh
-            #         point_cloud = trimesh.points.PointCloud(valid_points)
-            #         scene.add_geometry(point_cloud, node_name="scene_point_cloud")
+                if len(valid_points) > 0:
+                    # Create point cloud mesh
+                    point_cloud = trimesh.points.PointCloud(valid_points)
+                    scene.add_geometry(point_cloud, node_name="scene_point_cloud")
             
             # Add each reconstructed object with proper pose transformation
             for i, obj in enumerate(reconstruction.objects_3d):
@@ -504,8 +509,13 @@ class CASTPipeline:
                     # Handle scale if available
                     if hasattr(obj.pose, 'scale') and obj.pose.scale is not None:
                         # Apply scale to rotation matrix
-                        scaled_rotation = obj.pose.rotation @ np.diag(obj.pose.scale)
-                        transform[:3, :3] = scaled_rotation
+                        s = obj.pose.scale
+                        if np.ndim(s) == 0 or (hasattr(s, "__len__") and len(s) == 1):
+                            s = float(np.array(s).reshape(-1)[0])
+                            transform[:3, :3] = obj.pose.rotation * s
+                        else:
+                            s = np.array(s).reshape(3)
+                            transform[:3, :3] = obj.pose.rotation @ np.diag(s)
                     else:
                         transform[:3, :3] = obj.pose.rotation
                     
@@ -524,8 +534,15 @@ class CASTPipeline:
                     print(f"Warning: Failed to add object {obj.id} to scene: {e}")
                     continue
             
-            # Save the complete scene
-            scene_file = output_dir / "reconstructed_scene.glb"
+            # Add instance point cloud to scene before exporting
+            pc_path = output_dir / "depth_estimation" / "aggregated_instances_point_cloud.ply"
+            if pc_path.exists():
+                pc = trimesh.load(pc_path)
+                scene.add_geometry(pc, geom_name="instance_point_cloud")
+                print("Added instance point cloud to scene.")
+            
+            # Save the complete scene as OBJ
+            scene_file = output_dir / "reconstructed_scene.obj"
             scene.export(str(scene_file))
             print(f"Complete scene saved to: {scene_file}")
             
@@ -555,8 +572,13 @@ class CASTPipeline:
                     # Apply pose transformation
                     transform = np.eye(4)
                     if hasattr(obj.pose, 'scale') and obj.pose.scale is not None:
-                        scaled_rotation = obj.pose.rotation @ np.diag(obj.pose.scale)
-                        transform[:3, :3] = scaled_rotation
+                        s = obj.pose.scale
+                        if np.ndim(s) == 0 or (hasattr(s, "__len__") and len(s) == 1):
+                            s = float(np.array(s).reshape(-1)[0])
+                            transform[:3, :3] = obj.pose.rotation * s
+                        else:
+                            s = np.array(s).reshape(3)
+                            transform[:3, :3] = obj.pose.rotation @ np.diag(s)
                     else:
                         transform[:3, :3] = obj.pose.rotation
                     transform[:3, 3] = obj.pose.translation
@@ -564,7 +586,7 @@ class CASTPipeline:
                     mesh.apply_transform(transform)
                     
                     # Save individual object
-                    obj_file = objects_dir / f"object_{obj.id}_positioned.glb"
+                    obj_file = objects_dir / f"object_{obj.id}_positioned.ply"
                     mesh.export(str(obj_file))
                     
                 except Exception as e:
@@ -701,7 +723,7 @@ def create_pipeline(output_dir: Optional[str] = None,
         max_generation_retries: Maximum number of generation attempts with quality assessment (default: 3)
         pose_estimation_backend: Backend for pose estimation ("icp" or "pytorch")
         enable_render_and_compare: Whether to enable render-and-compare for pose estimation
-        render_compare_backend: Backend for render-and-compare ("qwen", "clip", or "orient_anything")
+        render_compare_backend: Backend for render-and-compare ("qwen", "clip", "orient_anything", or "orient_anything_v2")
         debug: Whether to enable debug mode
         
     Returns:

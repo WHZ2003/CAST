@@ -23,7 +23,7 @@ class PoseEstimationModule:
     
     def __init__(self, backend: Literal["icp", "pytorch"] = "pytorch", 
                  enable_render_and_compare: bool = False, 
-                 render_compare_backend: str = "clip",
+                 render_compare_backend: str = "chamfer_robust",
                  debug: bool = False):
         """
         Initialize pose estimation module
@@ -31,7 +31,13 @@ class PoseEstimationModule:
         Args:
             backend: Pose estimation backend ("icp" or "pytorch")
             enable_render_and_compare: Whether to enable render-and-compare for rotation estimation
-            render_compare_backend: Backend for render-and-compare ("qwen", "clip", or "orient_anything")
+            render_compare_backend: Backend for render-and-compare:
+                - "qwen": Use Qwen-VL for visual comparison
+                - "clip": Use CLIP for feature matching
+                - "orient_anything": Use Orient-Anything for direct angle prediction
+                - "orient_anything_v2": Use Orient-Anything V2 (VGGT-based) for direct angle prediction
+                - "chamfer": Use basic 3D Chamfer distance
+                - "chamfer_robust": Chamfer + normals + outlier rejection (best for cars/trees)
             debug: Whether to enable debug mode
         """
         self.icp_threshold = config.processing.icp_fitness_threshold
@@ -39,6 +45,7 @@ class PoseEstimationModule:
         self.tolerance = config.processing.icp_tolerance
         self.backend = backend
         self.enable_render_and_compare = enable_render_and_compare
+        self.render_compare_backend = render_compare_backend
         
         # Initialize render-and-compare module
         self.render_compare = RenderCompareModule(backend=render_compare_backend)
@@ -182,19 +189,22 @@ class PoseEstimationModule:
             extract_colors: Whether to extract RGB colors from the image
             
         Returns:
-            Tuple of (object_points, object_normals, object_colors) in OpenGL coordinates
+            Tuple of (object_points, object_normals, object_colors) in MoGe/OpenCV coordinates
             Colors is None if extract_colors=False
         """
         if detected_object.mask is None:
             print(f"Warning: No mask for object {detected_object.id}")
             return np.array([]), np.array([]), None
         
-        # Use the depth module's extract_object_point_cloud method with OpenGL coordinates
+        # Use the detected mask directly (no resizing / normalization)
+        mask = detected_object.mask
+
+        # Use the depth module's extract_object_point_cloud method with MoGe/OpenCV coordinates
         from ..modules.depth_estimation import DepthEstimationModule
         depth_module = DepthEstimationModule()
         
         result = depth_module.extract_object_point_cloud(
-            depth_estimation, image, detected_object.mask, use_opengl_coords=True
+            depth_estimation, image, mask, use_opengl_coords=False
         )
         
         # Handle both single return (points only) and tuple return (points, normals)
@@ -220,7 +230,7 @@ class PoseEstimationModule:
             valid_indices = ~np.any(np.isinf(masked_points) | np.isnan(masked_points) | (masked_points == 0), axis=1)
             object_colors = mask_colors[valid_indices]
         
-        print(f"Extracted {len(object_points)} points for object {detected_object.id} (OpenGL coords)")
+        print(f"Extracted {len(object_points)} points for object {detected_object.id} (MoGe/OpenCV coords)")
         return object_points, object_normals, object_colors
     
 
@@ -287,8 +297,9 @@ class PoseEstimationModule:
         # center = (min_coords + max_coords) / 2.0
         center = points.mean(axis=0)
         extent = max_coords - min_coords
-        # scale = np.max(extent) / 2.0  # Scale to fit in [-1, 1]
-        scale = np.max(extent[:2]) / 2.0
+        # scale = np.max(extent[:2]) / 2.0  # Scale to fit in [-1, 1]
+        # Use all dimensions (XYZ) for proper rotation around object's own axis
+        scale = np.max(extent) / 2.0
         
         if scale < 1e-8:  # Avoid division by zero
             scale = 1.0
@@ -620,7 +631,7 @@ class PoseEstimationModule:
                            scene_colors: Optional[np.ndarray] = None,
                            use_colors: bool = True, xyz_weight: float = 1.0, color_weight: float = 0.1,
                            forward_weight: float = 1.0, backward_weight: float = 1.0, rot_reg_weight: float = 0.05, 
-                           learning_rate: float = 0.01, num_iterations: int = 1000,
+                           learning_rate: float = 0.05, num_iterations: int = 1000,
                            initial_rotation: Optional[np.ndarray] = None,
                            fix_rotation: bool = False) -> Tuple[np.ndarray, float, bool]:
         """
@@ -728,6 +739,22 @@ class PoseEstimationModule:
             print(f"  Global registration failed for object {detected_object.id}, using render-and-compare...")
             
             try:
+                # For chamfer backends, set the depth points first
+                if self.render_compare_backend in ("chamfer", "chamfer_robust"):
+                    scene_colors_for_chamfer = None
+                    # Try to extract colors if available
+                    if image is not None:
+                        _, _, scene_colors_for_chamfer = self.extract_object_point_cloud_from_instance(
+                            depth_estimation, image, detected_object, extract_colors=True
+                        )
+                    # Normalize colors to 0-1 if needed
+                    if scene_colors_for_chamfer is not None and scene_colors_for_chamfer.max() > 1.0:
+                        scene_colors_for_chamfer = scene_colors_for_chamfer / 255.0
+                    
+                    # Pass normals for chamfer_robust
+                    scene_normals_for_chamfer = scene_normals if self.render_compare_backend == "chamfer_robust" else None
+                    self.render_compare.set_depth_points(scene_points, scene_colors_for_chamfer, scene_normals_for_chamfer)
+                
                 # Use render-and-compare to estimate rotation
                 render_rotation = self.render_compare.estimate_rotation_render_compare(
                     mesh, detected_object, output_dir
@@ -809,6 +836,17 @@ class PoseEstimationModule:
             if output_dir is None:
                 print("Warning: output_dir is None, cannot use render-and-compare")
             else:
+                # For chamfer backends, set the depth points first
+                if self.render_compare_backend in ("chamfer", "chamfer_robust"):
+                    # Normalize colors to 0-1 if needed
+                    scene_colors_for_chamfer = scene_colors.copy() if scene_colors is not None else None
+                    if scene_colors_for_chamfer is not None and scene_colors_for_chamfer.max() > 1.0:
+                        scene_colors_for_chamfer = scene_colors_for_chamfer / 255.0
+                    
+                    # Pass normals for chamfer_robust
+                    scene_normals_for_chamfer = scene_normals if self.render_compare_backend == "chamfer_robust" else None
+                    self.render_compare.set_depth_points(scene_points, scene_colors_for_chamfer, scene_normals_for_chamfer)
+                
                 initial_rotation = self.render_compare.estimate_rotation_render_compare(
                     mesh, detected_object, output_dir
                 )
@@ -822,7 +860,8 @@ class PoseEstimationModule:
             forward_weight, backward_weight, rot_reg_weight,
             learning_rate, num_iterations,
             initial_rotation=initial_rotation,
-            fix_rotation=(initial_rotation is not None)
+            fix_rotation= False
+            # fix_rotation=use_render_compare_rotation
         )
         if self.debug:
             self._vis_pcd(mesh_points, scene_points, transformation)
@@ -855,8 +894,8 @@ class PoseEstimationModule:
                    color_weight: float = 0.1,
                    forward_weight: float = 0.8,
                    backward_weight: float = 1.2,
-                   rot_reg_weight: float = 0.1,  # seems that the weight of 0.5 is too large  
-                   learning_rate: float = 0.02,
+                   rot_reg_weight: float = 0.01,  # seems that the weight of 0.5 is too large  
+                   learning_rate: float = 0.1,
                    num_iterations: int = 3000,
                    use_render_compare_rotation: bool = True) -> List[Object3D]:
         """

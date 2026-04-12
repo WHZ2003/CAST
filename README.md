@@ -113,6 +113,26 @@ Basically there are two roadmaps to get a component-level reconstruction(generat
   * Render-and-Compare + CLIP-based view selection -> **NOT working**
   * Render-and-Compare + Orient Anything -> **work**
 
+### Coordinate Frame Conventions (Technical Note)
+
+The pose estimation pipeline uses **MoGe/OpenCV coordinates consistently** throughout:
+
+| Frame | +X | +Y | +Z | Notes |
+|-------|-----|-----|-----|---------|
+| **MoGe/OpenCV** (unified) | right | down | forward (into scene) | Used everywhere in pipeline |
+| OpenGL | right | up | backward (camera looks -Z) | Conversion utilities available |
+| PyTorch3D | left | up | forward | Legacy renderer support |
+
+**Key implementation details:**
+- MoGe depth estimation outputs points in **OpenCV frame** (+X right, +Y down, +Z forward)
+- Scene points remain in **MoGe/OpenCV frame** (no conversion)
+- `render_compare` provides rotation in **MoGe/OpenCV camera frame**
+- All pose optimization operates in **MoGe/OpenCV camera frame**
+- Transform convention: **column-vector** (`X' = R @ (s * X) + t`)
+- Conversion utilities in `cast/utils/transform.py` for OpenGL/PyTorch3D if needed
+
+See `cast/utils/transform.py` for detailed documentation.
+
 ### Citation
 If you find this implementation helpful, please consider to cite the original paper and this repo. Thank you very much :)
 ```

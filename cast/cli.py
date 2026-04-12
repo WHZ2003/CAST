@@ -125,8 +125,8 @@ Examples:
         "--mesh-provider",
         type=str,
         choices=["tripo3d", "trellis", "hunyuan"],
-        default="tripo3d",
-        help="Mesh provider (default: tripo3d). hunyuan uses Hunyuan3D-Omni for geometry with point cloud conditioning and Hunyuan3D-2.1 for texture painting"
+        default="trellis",
+        help="Mesh provider (default: trellis). hunyuan uses Hunyuan3D-Omni for geometry with point cloud conditioning and Hunyuan3D-2.1 for texture painting"
     )
 
     parser.add_argument(
@@ -153,6 +153,14 @@ Examples:
     )
 
     parser.add_argument(
+        "--render-compare-backend",
+        type=str,
+        choices=["qwen", "clip", "orient_anything", "orient_anything_v2"],
+        default="orient_anything_v2",
+        help="Backend for render-and-compare (default: orient_anything_v2)"
+    )
+
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Debug mode"
@@ -168,6 +176,7 @@ Examples:
                                   mesh_base_url=args.mesh_base_url,
                                   pose_estimation_backend=args.pose_estimation_backend,
                                   enable_render_and_compare=args.render_and_compare,
+                                  render_compare_backend=args.render_compare_backend,
                                   debug=args.debug)
     except Exception as e:
         print(f"Error creating pipeline: {e}")
