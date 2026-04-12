@@ -1,2 +1,8 @@
 # Ignore generated image artifacts
 Qwen/generated_images/
+
+# Ignore PyTorch weight checkpoints
+*.pth
+/home/guest/CAST_Project/CAST/pytorch3d/
+.locks/
+models--facebook--dinov2-large/
