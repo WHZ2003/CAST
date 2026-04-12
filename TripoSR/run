@@ -1,1 +1,1 @@
-python run.py examples/sofa_inpainted.png --output-dir output/
+python run.py examples/blanket_inpaint.png --output-dir output/
