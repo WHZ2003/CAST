@@ -77,6 +77,8 @@ models--facebook--dinov2-large/
 pytorch3d/
 
 
+
+
 # Model files
 *.pth
 *.pt
@@ -86,6 +88,7 @@ pytorch3d/
 *.ply
 *.stl
 *.zip
+*.txt
 
 # Logs
 *.log
